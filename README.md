@@ -56,14 +56,14 @@ It's a **companion** for the [Claude Code extension for VS Code](https://marketp
 | --- | --- | --- | --- | --- | --- |
 | **Anthropic login** (default) | ✓ the account's own plan | ✓ haiku · sonnet · opus, as headless Claude Code with no tools | — | — | ✓ 5-hour, weekly, per-model weekly (Claude Code's own report) |
 | **Anthropic API key** | ✓ per token | ✓ | ✓ Claude Code, auto mode | — | tokens only |
-| **Z.ai GLM Coding Plan** | ✓ GLM-5.3 in every slot, 1M context | ✓ GLM-5.3, GLM-5.3-Flash | ✓ Claude Code on GLM, auto mode | — | ✓ Coding Plan windows (unofficial monitor) |
+| **Z.ai GLM Coding Plan** | ✓ the newest GLM (5.4 today) in every slot, 1M context | ✓ every current GLM Z.ai lists (GLM-5.4, GLM-5.3-Flash…) | ✓ Claude Code on GLM, auto mode | — | ✓ Coding Plan windows (unofficial monitor) |
 | **Poe** | ✓ its Claude models; others through the local proxy | ✓ Claude models | ✓ Claude models | — | — |
 | **Custom gateway** | ✓ | ✓ | ✓ | — | — |
 | **OpenAI Codex — ChatGPT plan** | — only Codex may use the plan | ✓ Codex, read-only, tools off | ✓ Codex itself, in its sandbox | ✓ Codex image generation | ✓ the plan's Codex windows (Codex's own report) |
 | **OpenAI Codex — API key** | ✓ GPT through the local proxy, per token | ✓ | ✓ | ✓ if the account has it | tokens only |
-| **Google AI plan** (Antigravity) | — only Antigravity may use the plan | ✓ Gemini 4 Argon / 3.8 Flash and the Claude and GPT-OSS models your plan includes, no tools | ✓ edit-only (no shell) | ✓ images, as 1024×1024 JPEGs | ✓ the plan's 5-hour and weekly windows, per model group (Antigravity's own report) |
+| **Google AI plan** (Antigravity) | — only Antigravity may use the plan | ✓ the Gemini 4 models (Neon, Carbon, Hydrogen…) and the Claude models your plan includes, no tools | ✓ edit-only (no shell) | ✓ images, as 1024×1024 JPEGs | ✓ the plan's 5-hour and weekly windows, per model group (Antigravity's own report) |
 
-**Effort** is set per role entry, low → max, and reaches each runner its own way: Claude Code's `--effort`, Codex's reasoning effort (within what the model takes), a thinking budget on Messages-API workers (Z.ai, gateways). **Images as input** (reviewing art, screenshots): every Claude model, and the Codex models that say so.
+**Effort** (thinking level) is set per worker — *Edit or Remove a Provider → Workers* ends with a thinking-level step offering only the levels each model takes — and per role entry, which wins when it names one; a call that names a worker runs at the worker's level. Low → max, and reaches each runner its own way: Claude Code's `--effort`, Codex's reasoning effort (within what the model takes), a thinking budget on Messages-API workers (Z.ai, gateways). **Images as input** (reviewing art, screenshots): every Claude model, and the Codex models that say so.
 
 ## A setup in practice
 
@@ -202,7 +202,7 @@ A window's **provider** decides where its requests go and who pays, without chan
 
 ### Models on a gateway
 
-- **Z.ai GLM Coding Plan** is set up as [Z.ai documents for Claude Code](https://docs.z.ai/devpack/tool/claude): GLM in the opus/sonnet/haiku slots (`glm-5.3[1m]`, `glm-5.3-flash[1m]`) with its 1M context window and a long request timeout. Change the slots under *Model aliases*.
+- **Z.ai GLM Coding Plan** is set up as [Z.ai documents for Claude Code](https://docs.z.ai/devpack/tool/claude): GLM in the opus/sonnet/haiku slots (e.g. `glm-5.4[1m]` for opus and sonnet, `glm-5.3-flash[1m]` for haiku) with its 1M context window and a long request timeout. The lineup comes from Z.ai itself — its `/v1/models` list, read with your key when the provider is added and refreshed daily — so a new GLM release shows up without a CPPO update. *Model aliases* lets you pick each slot from that list (newest first, older models below, or any id by hand; the `[1m]` marker is added for you), and the same list feeds Z.ai's workers. *Refresh model list* re-reads it now and, when Z.ai lists a newer main GLM than your opus/sonnet slots use, offers to switch to it and to add it as a worker — it never changes your aliases or saved role chains on its own.
 - **Gateways with a model list** (Poe, most custom ones): `/v1/models` is read when you add it, daily while a window uses it, and on *Refresh model list*. Only the Claude models it serves are kept, and Claude Code's model picker lists exactly those, each recognised as the model it is (thinking, effort levels, context window) and sent under the gateway's name for it (Poe's `claude-opus-4.8` is Anthropic's `claude-opus-4-8`). A model the gateway doesn't serve falls back to an allowed one instead of failing.
 - **Auto mode on gateways.** A gateway can't run Anthropic's in-request safety checks, so the extension says so up front (`CLAUDE_CODE_AUTO_MODE_SERVER=0`): auto mode then runs its classifier as separate requests on the gateway, without first holding a request behind an "isn't eligible" notice.
 
@@ -271,7 +271,7 @@ Instead of picking a model each time, the lead asks for a **role** — `delegate
 
 ### Agent tasks: real work, reviewed by the lead
 
-A worker enabled for agent tasks runs **Claude Code headless on its own model** (e.g. GLM-5.3 on Z.ai), in **auto mode** — or, for a Codex worker, **Codex itself** in its sandbox — inside a scratch **git worktree** of your repo. It edits files and runs builds and tests there; nothing reaches your working tree unless the lead reviews the diff and applies it.
+A worker enabled for agent tasks runs **Claude Code headless on its own model** (e.g. GLM-5.4 on Z.ai), in **auto mode** — or, for a Codex worker, **Codex itself** in its sandbox — inside a scratch **git worktree** of your repo. It edits files and runs builds and tests there; nothing reaches your working tree unless the lead reviews the diff and applies it.
 
 ![An agent task from start_task to apply: snapshot, worktree, headless run, collected diff, review, apply](docs/diagrams/agent-task-flow.png)
 
@@ -316,7 +316,7 @@ The account's hover card lists the workers and the recent tasks: worker, progres
 
 ### Google AI as a worker
 
-*Add a Provider → Google AI (Antigravity)* adds the models **your Google AI plan** includes — whatever `agy models` lists for your account, e.g. Gemini 4 Argon, Gemini 3.8 Flash, Claude Opus/Sonnet 5.5 and GPT-OSS 120B on AI Ultra — as workers. Everything runs through **Antigravity's own CLI** (`agy`); the extension never reads or sends its sign-in. A plan can't serve a chat window, and Gemini API keys are not offered here: they bill separately and the plan's quota doesn't apply to them.
+*Add a Provider → Google AI (Antigravity)* adds the models **your Google AI plan** includes — whatever `agy models` lists for your account, e.g. Gemini 4 Neon, Carbon and Hydrogen and Claude Opus/Sonnet 5.5 on AI Ultra; re-read daily, so Google's changes show up — as workers. Everything runs through **Antigravity's own CLI** (`agy`); the extension never reads or sends its sign-in. A plan can't serve a chat window, and Gemini API keys are not offered here: they bill separately and the plan's quota doesn't apply to them.
 
 - **Signing in.** Each provider gets **a sign-in of its own** by default: a private `HOME` (`~/.claude-windows/agy/<id>/home`) in which `agy` keeps its token as a file, with no D-Bus session — so a work provider and a personal one can't quietly ride on the same Google account. Adding it opens a terminal running `agy` for you to sign in (its browser may be a fresh profile); CPPO then checks with `agy models` — a signed-out `agy -p` doesn't fail, it opens a browser sign-in and hangs, so CPPO never sends a prompt without that check. Using the host's own sign-in (one per Linux user, possibly in the OS keyring) is an explicit choice, with the same one-time notice as Codex's when two Claude accounts share it. `AGY_ACCOUNT` isn't used: agy ignores a wrong value, so it can't pin an account.
 - **Consultations** run `agy -p` in an empty temporary folder with shell and URL actions denied.
@@ -349,8 +349,9 @@ All under **CPPO** in the Command Palette; most are also in the status bar hover
 | Forget a Saved Account | Remove an account and delete its token everywhere on this host. |
 | Switch Provider for This Window | Anthropic, an API key, or a gateway; reloads the window. |
 | Add a Provider | Presets (Z.ai, Poe), OpenAI Codex or Google AI (workers), an Anthropic API key, or a custom gateway. |
-| Edit or Remove a Provider | Key, URL, models, connection test, non-Claude models, workers. |
+| Edit or Remove a Provider | Key, URL, models, connection test, non-Claude models, workers and their thinking levels. |
 | Show Agent Tasks | Open a task's transcript, log or patch, or cancel it. |
+| Restart Extension | Restart this window's extensions (VS Code's extension host) when something is stuck — also in the account hover and on CPPO's error messages, and available even when CPPO failed to start. Claude Code reconnects; agent tasks keep running and are taken back. |
 | Show Worker Transcripts | A worker's tasks and consultations in this window. |
 | Show Provider Usage | How much of each plan is used. |
 | Orchestration (Roles and Fallbacks) | Roles by category, their chains, effort and thresholds, and who serves each now. |

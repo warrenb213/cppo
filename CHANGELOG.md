@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.22.0 — 2026-12-03
+
+### Added
+
+- **Z.ai's model list comes from Z.ai.** GLM-5.4 was out and working, but CPPO only offered GLM-5.3: the Z.ai preset's slots and its two workers were hard-coded. CPPO now reads Z.ai's own `/v1/models` (the Anthropic-compatible endpoint the preset already uses, with the provider's key — verified to list `glm-5.4` among 13 GLM models) when the provider is added, daily after that, and on *Refresh model list*, now offered for Z.ai too.
+  - **Model aliases** for Z.ai is a picker per slot (opus, sonnet, haiku): the live list newest first, pre-5 models under a separator, *Keep current*, or any id by hand; the `[1m]` 1M-window marker is added for you.
+  - **Workers** come from the same list (current GLM 5.x models; a worker you enabled stays listed, marked, if it drops off), so GLM-5.4 can be picked.
+  - A refresh that finds a newer main GLM than your opus/sonnet slots use **offers** to switch to it and to add it as a worker — your aliases and saved role chains never change on their own.
+  - New Z.ai providers start on the newest GLM it lists (`glm-5.4[1m]` for opus and sonnet, `glm-5.3-flash[1m]` for haiku); if the list can't be read, those are the defaults.
+- **A thinking level per worker.** *Edit or Remove a Provider → Workers* (and the Anthropic login's workers) ends with a step to set each worker's default thinking level, offering only what the model takes: Codex's and Google AI's per-model efforts, all five levels for Claude (Claude Code's `--effort`) and for gateway models (a thinking budget; low = thinking off). A call that names the worker runs at its level; a role entry with a level of its own still wins (an entry set to "worker default" uses it). The level shows in the Workers menu, `list_workers`, the account hover and the orchestration panel.
+- **CPPO: Restart Extension** restarts this window's extension host after a confirmation (Claude Code reconnects; agent tasks keep running and are re-adopted) — from the Command Palette, the account hover, and CPPO's error messages. It's registered even when CPPO couldn't start normally; without VS Code's restart command it offers a window reload instead.
+- **Google AI's model lineup is kept current.** Google replaced Gemini 4 Argon, Gemini 3.8 Flash and GPT-OSS with Gemini 4 Neon, Carbon and Hydrogen (agy 1.5.23), and a worker on Argon failed with agy's "not recognized" error because CPPO had only read the list once. Now the list is re-read daily (free: `agy models`), and right away when agy rejects a model; models with an **XHigh** level and the effort-less **Orchestrator** models are understood; xhigh/max reach the models that take them; a worker whose model is gone is reported unavailable (so roles skip it) and you're told once, with *Choose workers*. Any big Gemini 4 model counts as a strongest model in the role templates.
+- Role templates treat any plain GLM version (`glm-5.4`, not its -flash/-turbo variants) as a workhorse, instead of naming GLM-5.3.
+
+
 ## 1.21.0 — 2026-11-04
 
 ### Fixed

@@ -16,6 +16,21 @@ import type { UsageEntry } from './usage';
 export type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 export const EFFORTS: Effort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
 
+/** A stored level, if it is one: anything else (an old name, a typo) is ignored. */
+export function asEffort(value: unknown): Effort | undefined {
+  return typeof value === 'string' && (EFFORTS as string[]).includes(value) ? (value as Effort) : undefined;
+}
+
+/**
+ * The thinking levels a worker takes — what its picker offers. Codex and Google
+ * AI say so per model (`efforts`); every other worker takes all five (Claude
+ * Code's --effort, or a thinking budget on the Messages API). Empty: the model
+ * reports none, so none is set for it.
+ */
+export function workerEfforts(w: Pick<Worker, 'kind' | 'efforts'>): Effort[] {
+  return w.kind === 'codex' || w.kind === 'google' ? EFFORTS.filter((e) => w.efforts?.includes(e)) : EFFORTS;
+}
+
 /**
  * What a role needs from a worker. 'answer': any worker (delegate). 'agent': an
  * agent-task worker. 'image': an agent-task worker that can generate images
@@ -62,10 +77,12 @@ const m = (w: Worker, re: RegExp) => re.test(w.model);
 /** Subscriptions first: the Anthropic login, Z.ai's Coding Plan, Codex on ChatGPT, Google AI. */
 const subscription = (w: Worker) => Boolean(w.plan);
 const fast = /haiku|flash|luna|mini|lite|nano/i;
-// "mini" inside Gemini's name doesn't make Argon a quick model.
+// "mini" inside Gemini's name doesn't make it a quick model.
 const isFast = (w: Worker) => fast.test(w.kind === 'google' ? w.model.replace(/^gemini-/i, '') : w.model);
-const strongest = /opus|astra|ultra|gemini-4-argon/i;
-const workhorse = /sonnet|sol|glm-5\.3(?!-flash)|terra/i;
+const strongest = /opus|astra|ultra|^gemini-4-(?!.*(?:flash|lite))/i;
+// A GLM counts as a workhorse only as a plain version (glm-5.3, glm-5.4…), not
+// as one of its fast/small variants (-flash, -flashx, -turbo, -air) or -legal.
+const workhorse = /sonnet|sol|^glm-\d+(?:\.\d+)?$|terra/i;
 
 export const CATALOG: RoleDef[] = [
   {
@@ -268,7 +285,8 @@ export function candidates(
       pressure = Math.max(pressure, win.usedPct / Math.max(limit, 1));
       if (win.usedPct >= limit && !over) over = `${w.providerName} ${win.label} at ${Math.round(win.usedPct)}% (threshold ${limit}%)`;
     }
-    const c = { worker: w, effort: e.effort, pressure };
+    // The entry's own level, else the worker's default (set with its workers).
+    const c = { worker: w, effort: e.effort ?? w.effort, pressure };
     if (over) {
       skipped.push({ worker: e.worker, reason: over });
       later.push(c);

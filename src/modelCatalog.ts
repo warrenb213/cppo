@@ -184,6 +184,70 @@ export function newest(catalog: CatalogModel[], family: Family): CatalogModel | 
   return catalog.find((m) => m.family === family); // parseCatalog sorts newest first
 }
 
+/** A GLM model Z.ai's Coding Plan serves, from its Anthropic-style `/v1/models`. */
+export interface ZaiModel {
+  /** Z.ai's id, without the `[1m]` marker Claude Code uses for the 1M window. */
+  id: string;
+  /** Display name, e.g. "GLM-5.4" — Z.ai's own naming, for menus and notes. */
+  name: string;
+  /** Release date (ms) when Z.ai gives one — what "newest first" sorts by. */
+  created?: number;
+}
+
+/** A GLM id's version as [major, minor] (glm-5.4 → [5, 4]); [0, 0] when unparseable. */
+export function zaiVersion(id: string): [number, number] {
+  const m = /^glm-(\d+)(?:\.(\d+))?/i.exec(id);
+  return m ? [Number(m[1]), Number(m[2] ?? 0)] : [0, 0];
+}
+
+/**
+ * Z.ai's model list, newest first. Tolerant of shape: Z.ai answers Anthropic's
+ * ({id, display_name, created_at}) but the OpenAI one ({id, created}, seconds)
+ * is accepted too. Anything not named `glm-*` is dropped.
+ */
+export function parseZaiModels(body: unknown): ZaiModel[] {
+  const data = (body as { data?: unknown })?.data;
+  if (!Array.isArray(data)) throw new Error('the response has no model list');
+  const out: ZaiModel[] = [];
+  for (const raw of data) {
+    const m = raw as { id?: unknown; display_name?: unknown; created_at?: unknown; created?: unknown };
+    if (typeof m.id !== 'string' || !/^glm-/i.test(m.id)) continue;
+    const t = typeof m.created_at === 'string' ? Date.parse(m.created_at) : typeof m.created === 'number' ? m.created * 1000 : NaN;
+    out.push({
+      id: m.id.replace(/\[1m\]$/i, ''),
+      name: typeof m.display_name === 'string' && m.display_name ? m.display_name : m.id,
+      ...(Number.isFinite(t) && { created: t }),
+    });
+  }
+  return out.sort((a, b) => {
+    // Newest first: by release date, then version, and at the same version the
+    // plain model ahead of its variants (-flash, -air…).
+    const bare = (m: ZaiModel) => (/^glm-[\d.]+$/i.test(m.id) ? 0 : 1);
+    return (
+      (b.created ?? 0) - (a.created ?? 0) ||
+      zaiVersion(b.id)[0] - zaiVersion(a.id)[0] ||
+      zaiVersion(b.id)[1] - zaiVersion(a.id)[1] ||
+      bare(a) - bare(b) ||
+      a.id.localeCompare(b.id)
+    );
+  });
+}
+
+/**
+ * Reads Z.ai's model list from the same base URL and bearer key the preset
+ * already uses (`GET ${baseUrl}/v1/models`). New GLM releases show up here
+ * without an extension update.
+ */
+export async function fetchZaiModels(baseUrl: string, key: string): Promise<ZaiModel[]> {
+  const url = `${baseUrl.replace(/\/+$/, '')}/v1/models`;
+  const res = await fetch(url, {
+    headers: { Authorization: `Bearer ${key}`, 'anthropic-version': '2023-06-01' },
+    signal: AbortSignal.timeout(20_000),
+  });
+  if (!res.ok) throw new Error(`${url} answered HTTP ${res.status}`);
+  return parseZaiModels(await res.json());
+}
+
 export interface ModelSettings {
   /** ANTHROPIC_DEFAULT_<FAMILY>_MODEL values: Anthropic IDs, mapped by the overrides. */
   env: Record<string, string>;

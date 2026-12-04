@@ -18,6 +18,7 @@ import { Transcripts } from './transcripts';
 import { allWorkingDirs, windowWorkingDir, workingRoot } from './workdir';
 import { removeStrayLinks } from './litellm';
 import { log, showLog } from './log';
+import { RESTART_COMMAND, restartExtensionHost } from './restart';
 import { blockedByUnmarked, otherCopies, ownGeneration, stepAside, suggestRemoving } from './copies';
 import { startLease } from './lease';
 
@@ -61,10 +62,14 @@ function activateUnsupported(context: vscode.ExtensionContext): void {
   item.show();
 
   // The commands stay registered so palette entries and keybindings don't die
-  // with a cryptic "command not found" — they all explain the same thing.
+  // with a cryptic "command not found" — they all explain the same thing, save
+  // the log and the restart, which work in any state.
   const explain = () => void vscode.window.showInformationMessage(msg);
   context.subscriptions.push(
     item,
+    // Inert mode is not a failure, but if the user got here because something
+    // went wrong, the way back is one they can find.
+    vscode.commands.registerCommand(RESTART_COMMAND, () => restartExtensionHost()),
     vscode.commands.registerCommand('cppo.switchAccount', explain),
     vscode.commands.registerCommand('cppo.captureAccount', explain),
     vscode.commands.registerCommand('cppo.removeProfile', explain),
@@ -200,11 +205,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           await fn();
         } catch (err) {
           log(`ERROR in ${id}: ${(err as Error).stack ?? String(err)}`);
-          const pick = await vscode.window.showErrorMessage(
-            `CPPO: ${(err as Error).message}`,
-            'Show log'
-          );
+          // A failing command often means a host that's out of step with what's
+          // on disk; restarting it is the fix that needs no diagnosis.
+          const pick = await vscode.window.showErrorMessage(`CPPO: ${(err as Error).message}`, 'Show log', 'Restart Extension');
           if (pick === 'Show log') showLog();
+          else if (pick === 'Restart Extension') await restartExtensionHost();
         }
       });
     } catch (err) {
@@ -220,6 +225,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     cmd('cppo.removeProfile', () => wizard.removeAccountInteractive()),
     cmd('cppo.showStatus', () => statusBar.onClick()),
     cmd('cppo.showLog', () => showLog()),
+    // Registered before anything that can fail below: it is for when they did.
+    cmd(RESTART_COMMAND, () => restartExtensionHost()),
     cmd('cppo.switchProvider', () => providers.switchInteractive()),
     cmd('cppo.addProvider', () => providers.addInteractive()),
     cmd('cppo.editProvider', () => providers.editInteractive()),

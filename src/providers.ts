@@ -8,12 +8,13 @@ import { LOGIN_PROVIDER } from './delegate';
 import type { Worker, WorkerSource } from './delegate';
 import type { AgentRunSpec } from './agentTasks';
 import type { RolePolicy } from './roles';
+import { asEffort, Effort, THINKING_BUDGET, workerEfforts } from './roles';
 import { HostState } from './hostState';
 import { readIdentity } from './accounts';
 import { allWorkingDirs, workingRoot } from './workdir';
 import { NOTICE_KEY } from './setupWizard';
 import { log } from './log';
-import { CatalogModel, Family, FAMILIES, fetchCatalog, modelSettings, newest, OtherModel, toAnthropic } from './modelCatalog';
+import { CatalogModel, Family, FAMILIES, fetchCatalog, modelSettings, newest, OtherModel, toAnthropic, fetchZaiModels, ZaiModel, zaiVersion } from './modelCatalog';
 import { ensureProxy, install, isInstalled, ProxyHandle, proxyConfig, proxyLogFile, proxyPort, stopProxy } from './litellm';
 import {
   CODEX_FALLBACK_MODELS,
@@ -88,6 +89,8 @@ export interface Provider {
   googleHome?: 'own' | 'shared';
   /** Google AI's model families and image capability, reported by agy itself. */
   googleModels?: AgyModel[];
+  /** When Google's model list was read (ms). */
+  googleModelsAt?: number;
   googleImages?: boolean;
   /** Codex only: its ChatGPT plan (Codex's own sign-in) or an OpenAI API key. */
   codexAuth?: CodexAuth;
@@ -113,6 +116,10 @@ export interface Provider {
   catalog?: CatalogModel[];
   /** When the catalog was read (ms). */
   catalogAt?: number;
+  /** Z.ai only: the GLM models its /v1/models lists, newest first (see modelCatalog.ts). */
+  zaiModels?: ZaiModel[];
+  /** When that list was read (ms). */
+  zaiModelsAt?: number;
   /** Non-Claude models the gateway serves in OpenAI's format, from the same list. */
   otherCatalog?: OtherModel[];
   /** The non-Claude models the user enabled. Any at all routes the provider through the local LiteLLM proxy. */
@@ -125,6 +132,12 @@ export interface Provider {
   workers?: string[];
   /** Of those, the ones that may also run agent tasks (agentTasks.ts): tools, in a worktree. */
   agentWorkers?: string[];
+  /**
+   * Of those, the thinking level each runs at by default (roles.ts Effort), by
+   * model. A role-chain entry with a level of its own wins; a call that names
+   * the worker runs at this one. Dropped with the worker.
+   */
+  workerEfforts?: Record<string, Effort>;
 }
 
 /** Where versions up to 1.7 kept every provider: globalState, shared by every host and account. */
@@ -223,9 +236,10 @@ const PRESETS: Record<GatewayPreset, PresetDef> = {
     keyHint: 'An API key from your Z.ai Coding Plan (z.ai → API keys)',
     // Z.ai's documented Claude Code setup (docs.z.ai/devpack/tool/claude): GLM
     // in every slot, `[1m]` so Claude Code knows the 1M window, compaction and
-    // a long timeout to match. Its slots are fixed, so no model list is read —
-    // that list would only offer GLM again, through the proxy it doesn't need.
-    models: { opus: 'glm-5.3[1m]', sonnet: 'glm-5.3[1m]', haiku: 'glm-5.3-flash[1m]' },
+    // a long timeout to match. These slots are only the offline fallback: the
+    // lineup itself is read from Z.ai's /v1/models (refreshZaiModels), so a new
+    // GLM release needs no extension update.
+    models: { opus: 'glm-5.4[1m]', sonnet: 'glm-5.4[1m]', haiku: 'glm-5.3-flash[1m]' },
     env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '1000000', API_TIMEOUT_MS: '3000000' },
     readsCatalog: false,
   },
@@ -497,9 +511,48 @@ const LOGIN_WORKER_NOTES: Record<string, string> = {
   opus: 'Claude Opus — the hardest questions',
 };
 
+/** Z.ai's list when none has been read yet (offline, or the read failed): the preset's models, so nothing breaks. */
+const ZAI_FALLBACK_MODELS: ZaiModel[] = [
+  { id: 'glm-5.4', name: 'GLM-5.4' },
+  { id: 'glm-5.3', name: 'GLM-5.3' },
+  { id: 'glm-5.3-flash', name: 'GLM-5.3-Flash' },
+];
+
+/** The GLM lineup to work from: Z.ai's list when read, the preset's models otherwise. Newest first. */
+function zaiModelList(p: Provider): ZaiModel[] {
+  return p.zaiModels?.length ? p.zaiModels : ZAI_FALLBACK_MODELS;
+}
+
+/** A GLM worth offering by default: version 5 or newer, and not one of the -legal tunings. */
+const isCurrentZai = (id: string) => zaiVersion(id)[0] >= 5 && !/-legal$/i.test(id);
+
+/** The main GLM of a lineup: a plain version (glm-5.4), else anything that isn't a fast/small variant. */
+function zaiMain(list: ZaiModel[]): ZaiModel | undefined {
+  return (
+    list.find((m) => /^glm-[\d.]+$/i.test(m.id)) ??
+    list.find((m) => !/-(?:flash\w*|turbo|air|legal)$/i.test(m.id))
+  );
+}
+
+/** One line for the lead, from the model's name: how Z.ai positions it. */
+function zaiModelNote(id: string, name: string): string {
+  if (/-legal$/i.test(id)) return `${name} — the main model, tuned for legal work`;
+  if (/-flashx/i.test(id)) return `${name} — fastest: summaries, bulk rewriting, quick checks`;
+  if (/-flash/i.test(id)) return `${name} — fast: summaries, bulk rewriting, quick checks`;
+  if (/-turbo/i.test(id)) return `${name} — fast: quick answers, bulk work`;
+  if (/-air/i.test(id)) return `${name} — light: quick answers, bulk work`;
+  return `${name} — strongest GLM: second opinions, reviews, harder questions`;
+}
+
 /** The models a provider can offer as workers, with a one-line note for the lead. */
 export function workerChoices(p: Provider): Array<{ model: string; note: string }> {
-  if (isGoogle(p)) return (p.googleModels ?? []).map((m) => ({ model: m.id, note: `${m.name} — ${m.note.replace(/\.$/, '')} (Google AI)` }));
+  if (isGoogle(p)) {
+    const out = (p.googleModels ?? []).map((m) => ({ model: m.id, note: `${m.name} — ${m.note.replace(/\.$/, '')} (Google AI)` }));
+    for (const model of new Set(p.workers ?? [])) {
+      if (!out.some((m) => m.model === model)) out.push({ model, note: `${model} — no longer offered by Google AI` });
+    }
+    return out;
+  }
   if (isCodex(p)) {
     return (p.codexModels?.length ? p.codexModels : CODEX_FALLBACK_MODELS).map((m) => ({
       model: m.id,
@@ -514,10 +567,17 @@ export function workerChoices(p: Provider): Array<{ model: string; note: string 
     ];
   }
   if (p.preset === 'zai') {
-    return [
-      { model: 'glm-5.3', note: 'GLM-5.3 — second opinions, reviews, harder questions (slower)' },
-      { model: 'glm-5.3-flash', note: 'GLM-5.3-Flash — fast: summaries, bulk rewriting, quick checks' },
-    ];
+    const list = zaiModelList(p);
+    const enabled = new Set(p.workers ?? []);
+    // Current models by default; an enabled one stays even when it ages out of
+    // that filter or off the list, so existing role chains don't break silently.
+    const out = list
+      .filter((m) => isCurrentZai(m.id) || enabled.has(m.id))
+      .map((m) => ({ model: m.id, note: zaiModelNote(m.id, m.name) }));
+    for (const model of enabled) {
+      if (!list.some((m) => m.id === model)) out.push({ model, note: `${model} — not in Z.ai's current list` });
+    }
+    return out;
   }
   const ids = p.catalog?.length
     ? p.catalog.map((m) => m.gatewayId)
@@ -546,6 +606,67 @@ function parseModels(input: string): Provider['models'] | string {
 function workerId(p: Provider, model: string): string {
   const slug = p.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'provider';
   return `${slug}/${model}`;
+}
+
+/** A worker model for the Workers menu rows: its agent-task mark and its thinking level, when it has either. */
+function workerMark(model: string, agent: boolean | undefined, effort: Effort | undefined): string {
+  const marks = [agent && '+agent', effort].filter(Boolean);
+  return marks.length ? `${model} (${marks.join(', ')})` : model;
+}
+
+/**
+ * Stored thinking levels, kept to the models still enabled as workers. A level
+ * that isn't one (an old name, a typo) is ignored.
+ */
+function keptEfforts(stored: Record<string, unknown> | undefined, models: string[]): Record<string, Effort> {
+  const out: Record<string, Effort> = {};
+  for (const [model, value] of Object.entries(stored ?? {})) {
+    const effort = asEffort(value);
+    if (effort && models.includes(model)) out[model] = effort;
+  }
+  return out;
+}
+
+/** One worker in the thinking-level picker (ProviderManager.pickEfforts). */
+interface EffortPick {
+  model: string;
+  agent?: boolean;
+  /** The levels the model takes; empty = it reports none, so it isn't offered. */
+  levels: Effort[];
+  /** How the level reaches the model. */
+  via: string;
+  /** Its answers run on the Messages API (not through Codex or agy), where the level is a thinking budget. */
+  budget?: boolean;
+  effort?: Effort;
+}
+
+/** A provider's enabled workers for the thinking-level picker, with their current levels. */
+function providerEffortPicks(p: Provider, agents: string[], current: Record<string, Effort>): EffortPick[] {
+  // Codex and Google AI say what each model takes; every other worker takes all five.
+  const kind = isCodex(p) ? ('codex' as const) : isGoogle(p) ? ('google' as const) : undefined;
+  const efforts = new Map(((kind === 'codex' ? p.codexModels : p.googleModels) ?? []).map((m) => [m.id, m.efforts]));
+  return (p.workers ?? []).map((model) => {
+    const agent = agents.includes(model);
+    return {
+      model,
+      agent,
+      levels: workerEfforts(kind ? { kind, efforts: efforts.get(model) } : {}),
+      via: kind === 'codex'
+        ? "Codex's model_reasoning_effort"
+        : kind === 'google'
+          ? "agy's effort variant of the model"
+          : agent
+            ? "Claude Code's --effort in agent tasks; a thinking budget in answers"
+            : 'a thinking budget on the Messages API',
+      ...(!kind && { budget: true }),
+      ...(current[model] && { effort: current[model] }),
+    };
+  });
+}
+
+/** The Anthropic login's workers for the thinking-level picker: Claude Code headless, on its own subscription. */
+function loginEffortPicks(models: string[], current: Record<string, Effort>): EffortPick[] {
+  return models.map((model) => ({ model, levels: workerEfforts({}), via: "Claude Code's --effort, headless", ...(current[model] && { effort: current[model] }) }));
 }
 
 /**
@@ -587,6 +708,8 @@ export interface ModelOffer {
   limits: string[];
   enabled: boolean;
   agentEnabled: boolean;
+  /** Its default thinking level, when one is set (see Provider.workerEfforts). */
+  effort?: Effort;
 }
 
 export class ProviderManager implements vscode.Disposable, WorkerSource {
@@ -790,8 +913,30 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
     this.onDidChange.fire();
   }
 
+  /** The thinking level of each of this account's login workers: model → level. */
+  private loginEfforts(): Record<string, Effort> {
+    const email = this.email();
+    const stored = email ? this.state.get<Record<string, Record<string, unknown>>>('claudeProfiles.loginWorkerEfforts', {})[email] : undefined;
+    return keptEfforts(stored, Object.keys(stored ?? {}));
+  }
+
+  /** No write when nothing changes (setLoginWorkers just fired for the same edit). */
+  private async setLoginEfforts(efforts: Record<string, Effort> | undefined): Promise<void> {
+    const email = this.email();
+    if (!email) return;
+    const all = this.state.get<Record<string, Record<string, unknown>>>('claudeProfiles.loginWorkerEfforts', {});
+    // Key order aside, the same levels: nothing to write.
+    const same = (x: unknown) => JSON.stringify(Object.entries(x ?? {}).sort());
+    if (same(all[email]) === same(efforts)) return;
+    if (efforts && Object.keys(efforts).length > 0) all[email] = efforts;
+    else delete all[email];
+    await this.state.update('claudeProfiles.loginWorkerEfforts', all);
+    this.onDidChange.fire();
+  }
+
   /** WorkerSource: every model of this account's providers enabled as a worker. */
   workers(): Worker[] {
+    const loginEfforts = this.loginEfforts();
     const login = this.loginWorkers().map((model) => ({
       id: `anthropic-login/${model}`,
       providerId: '__login__',
@@ -802,9 +947,11 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
       note: `${LOGIN_WORKER_NOTES[model] ?? model} — on this account's own subscription`,
       kind: 'login' as const,
       plan: true,
+      ...(loginEfforts[model] && { effort: loginEfforts[model] }),
     }));
     return [...login, ...this.list().flatMap((p) => {
       const notes = new Map(workerChoices(p).map((c) => [c.model, c.note]));
+      const efforts = keptEfforts(p.workerEfforts, p.workers ?? []);
       return (p.workers ?? []).map((model) => ({
         id: workerId(p, model),
         providerId: p.id,
@@ -814,6 +961,7 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
         auth: isNative(p) ? ('x-api-key' as const) : p.auth,
         note: notes.get(model) ?? `${model} on ${p.name}`,
         agent: (p.agentWorkers ?? []).includes(model),
+        ...(efforts?.[model] && { effort: efforts[model] }),
         ...(p.preset && { preset: p.preset }),
         ...(isCodex(p) && { kind: 'codex' as const, efforts: p.codexModels?.find((x) => x.id === model)?.efforts, images: p.codexImages }),
         ...(isGoogle(p) && { kind: 'google' as const, efforts: p.googleModels?.find((x) => x.id === model)?.efforts, images: p.googleImages, noShell: true, usageScope: p.googleModels?.find((x) => x.id === model)?.usageScope }),
@@ -848,7 +996,11 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
       );
       if (ok !== 'Allow') return;
     }
+    // Thinking levels come next, before anything is saved.
+    const before = keptEfforts(this.loginEfforts(), models);
+    const efforts = models.length ? await this.pickEfforts(LOGIN_PROVIDER, loginEffortPicks(models, before)) : undefined;
     await this.setLoginWorkers(models);
+    await this.setLoginEfforts(efforts ?? before);
     vscode.window.showInformationMessage(models.length ? `Login workers: ${models.join(', ')}. New Claude Code sessions get them.` : 'Login workers are off.');
   }
 
@@ -861,6 +1013,7 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
     const p = w && this.list().find((x) => x.id === w.providerId);
     if (!w || !p) return undefined;
     if (isGoogle(p)) {
+      if (!p.googleModels?.some((m) => m.id === w.model)) throw new Error(`${w.model} is no longer offered by Google AI — pick a current model under Workers`);
       const ctx = await this.googleContext(p.id);
       if (!ctx) return undefined;
       // A signed-out `agy -p` doesn't fail: it starts a browser sign-in and hangs. Never launch it signed out.
@@ -922,6 +1075,49 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
     return this.list().find((p) => p.id === providerId)?.googleModels ?? [];
   }
 
+  /** Share free catalog refreshes across sync, the panel and failed consultations. */
+  private readonly googleRefreshes = new Map<string, Promise<AgyModel[]>>();
+
+  async refreshGoogleModels(providerId: string): Promise<AgyModel[]> {
+    const pending = this.googleRefreshes.get(providerId);
+    if (pending) return pending;
+    const refresh = (async () => {
+      const ctx = await this.googleContext(providerId);
+      if (!ctx) throw new Error('Google AI not available (no `agy` on this host)');
+      const catalog = await agyModels(ctx);
+      if (!catalog.signedIn) throw new Error(catalog.message ?? 'Google AI is not signed in');
+      await this.storeGoogleModels(providerId, catalog.models);
+      return catalog.models;
+    })();
+    this.googleRefreshes.set(providerId, refresh);
+    try {
+      return await refresh;
+    } finally {
+      this.googleRefreshes.delete(providerId);
+    }
+  }
+
+  /** Save the catalog before offering a picker, so the same removal is announced only once. */
+  private async storeGoogleModels(providerId: string, models: AgyModel[]): Promise<void> {
+    const p = this.list().find((x) => x.id === providerId && isGoogle(x));
+    if (!p) return;
+    const gone = (p.workers ?? []).filter((id) => p.googleModels?.some((m) => m.id === id) && !models.some((m) => m.id === id));
+    await this.save(this.list().map((x) => x.id === p.id ? { ...x, googleModels: models, googleModelsAt: Date.now() } : x));
+    this.onDidChange.fire();
+    if (gone.length) void this.noticeGoneGoogleModels(p.id, p.name, gone).catch((err) => log(`provider ${p.name}: choosing Google AI workers failed — ${(err as Error).message}`));
+  }
+
+  private async noticeGoneGoogleModels(providerId: string, name: string, gone: string[]): Promise<void> {
+    const pick = await vscode.window.showInformationMessage(`${name}: ${gone.join(', ')} no longer offered by Google AI. Choose current models under Workers.`, 'Choose workers');
+    if (pick !== 'Choose workers') return;
+    const p = this.list().find((x) => x.id === providerId);
+    if (!p) return;
+    const picked = await this.pickWorkers(p);
+    if (!picked) return;
+    await this.save(this.list().map((x) => x.id === p.id ? { ...x, workers: picked.workers, agentWorkers: picked.agentWorkers, workerEfforts: picked.workerEfforts } : x));
+    this.onDidChange.fire();
+  }
+
   /**
    * Every model this account's providers can serve as a worker, with what each
    * can do and whether it's enabled. Capabilities come from the providers
@@ -931,12 +1127,13 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
   offers(): ModelOffer[] {
     const out: ModelOffer[] = [];
     const login = new Set(this.loginWorkers());
+    const loginEfforts = this.loginEfforts();
     for (const [model, note] of Object.entries(LOGIN_WORKER_NOTES)) {
       out.push({
         id: `anthropic-login/${model}`, providerId: '__login__', providerName: LOGIN_PROVIDER, model, note, kind: 'login', plan: true,
         can: { answer: true, agent: false, image: false, vision: true },
         limits: ['agent tasks: not on the login (they run Claude Code on a provider key)'],
-        enabled: login.has(model), agentEnabled: false,
+        enabled: login.has(model), agentEnabled: false, effort: loginEfforts[model],
       });
     }
     for (const p of this.list()) {
@@ -960,7 +1157,7 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
           ...(isCodex(p) && { kind: 'codex' as const }), ...(isGoogle(p) && { kind: 'google' as const, noShell: true, usageScope: p.googleModels?.find((m) => m.id === c.model)?.usageScope }), ...(p.preset && { preset: p.preset }), plan,
           can: { answer: true, agent: true, image, vision: isGoogle(p) ? /gemini|claude/i.test(c.model) : isCodex(p) ? Boolean(cm?.vision) : /claude/i.test(c.model) || isNative(p) },
           limits,
-          enabled: on.has(c.model), agentEnabled: agentOn.has(c.model),
+          enabled: on.has(c.model), agentEnabled: agentOn.has(c.model), effort: asEffort(p.workerEfforts?.[c.model]),
         });
       }
     }
@@ -1024,10 +1221,16 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
         void this.noticeMissingGoogle();
         continue;
       }
-      const catalog = await agyModels(ctx);
-      if (!catalog.signedIn) continue;
-      const images = p.googleImages ?? await agyImageSupport(ctx, catalog.models);
-      await this.save(this.list().map((x) => x.id === p.id ? { ...x, googleModels: catalog.models, ...(images !== undefined && { googleImages: images }) } : x));
+      let models: AgyModel[];
+      try {
+        models = await this.refreshGoogleModels(p.id);
+      } catch (err) {
+        log(`provider ${p.name}: could not read Google's model list — ${(err as Error).message}`);
+        continue;
+      }
+      if (p.googleImages !== undefined) continue;
+      const images = await agyImageSupport(ctx, models);
+      if (images !== undefined) await this.save(this.list().map((x) => x.id === p.id ? { ...x, googleImages: images } : x));
     }
   }
 
@@ -1226,11 +1429,37 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
   }
 
   /**
+   * Re-reads Z.ai's model list on the same occasions the Claude catalog refreshes
+   * (refreshCatalog routes here): when missing or older than a day, or forced
+   * from the edit menu. Best effort — on failure the last list is kept, and with
+   * none ever read the preset's models apply (zaiModelList).
+   */
+  private async refreshZaiModels(provider: Provider, key: string, force = false): Promise<Provider> {
+    if (provider.preset !== 'zai') return provider;
+    const fresh = provider.zaiModelsAt && Date.now() - provider.zaiModelsAt < CATALOG_TTL_MS;
+    if (!force && fresh) return provider;
+    try {
+      const models = await fetchZaiModels(provider.baseUrl, key);
+      if (models.length === 0) throw new Error('the response lists no GLM models');
+      const updated: Provider = { ...provider, zaiModels: models, zaiModelsAt: Date.now() };
+      await this.save(this.list().map((p) => (p.id === provider.id ? updated : p)));
+      log(`provider ${provider.name}: ${models.length} GLM models on /v1/models (${models.map((m) => m.id).join(', ')})`);
+      return updated;
+    } catch (err) {
+      log(`provider ${provider.name}: could not read Z.ai's model list — ${(err as Error).message}`);
+      if (force) throw err;
+      return provider;
+    }
+  }
+
+  /**
    * Re-reads the provider's model list when it's missing or older than a day.
    * Best effort: a gateway that's down, or has no /v1/models, keeps the list it
    * had (or none — the manual aliases still apply).
    */
   private async refreshCatalog(provider: Provider, key: string, force = false): Promise<Provider> {
+    // Z.ai serves no Claude models, so the Claude catalog doesn't apply — its own GLM list does.
+    if (provider.preset === 'zai') return this.refreshZaiModels(provider, key, force);
     if (!readsCatalog(provider)) return provider; // Anthropic itself, or a preset with fixed models
     // A list read before non-Claude models existed (≤ 1.5) has no otherCatalog: re-read it now.
     const fresh = provider.catalogAt && Date.now() - provider.catalogAt < CATALOG_TTL_MS && provider.otherCatalog;
@@ -1341,6 +1570,12 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
     // Until this host has adopted the shared providers, a window's provider can't
     // be found yet — acting now would reset it to the Anthropic login.
     if (!this.state.get<boolean>('claudeProfiles.providersMigrated')) return;
+    // Google is workers-only: refresh even when this window has no chat provider.
+    // Only `agy models` runs here; image capability probes can send a prompt.
+    for (const p of this.list()) {
+      if (!isGoogle(p) || (p.googleModelsAt && Date.now() - p.googleModelsAt < CATALOG_TTL_MS)) continue;
+      await this.refreshGoogleModels(p.id).catch((err) => log(`provider ${p.name}: could not read Google's model list — ${(err as Error).message}`));
+    }
     const id = this.context.workspaceState.get<string>(ACTIVE_KEY);
     if (!id || !this.settingsFile()) return;
     let provider = this.get(id);
@@ -1596,7 +1831,33 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
 
     let added = provider;
     let found: string;
-    if (!readsCatalog(provider)) {
+    if (presetId === 'zai') {
+      // Read what Z.ai serves, so the slots follow its lineup (newest main GLM
+      // for opus/sonnet, newest -flash for haiku) — the preset's models only
+      // stand in when that can't be read.
+      try {
+        added = await vscode.window.withProgress(
+          { location: vscode.ProgressLocation.Notification, title: `Reading ${provider.name}'s model list…` },
+          () => this.refreshZaiModels(provider, key.trim(), true)
+        );
+        const list = zaiModelList(added);
+        const main = zaiMain(list);
+        const flash = list.find((m) => /-flash$/i.test(m.id)) ?? list.find((m) => /-flash/i.test(m.id));
+        if (main || flash) {
+          added = {
+            ...added,
+            models: {
+              ...(main && { opus: `${main.id}[1m]`, sonnet: `${main.id}[1m]` }),
+              ...(flash && { haiku: `${flash.id}[1m]` }),
+            },
+          };
+          await this.save(this.list().map((p) => (p.id === added.id ? added : p)));
+        }
+        found = `models: ${describeModels(added)}.`;
+      } catch (err) {
+        found = `models: ${describeModels(provider)} — Z.ai's model list couldn't be read (${(err as Error).message}).`;
+      }
+    } else if (!readsCatalog(provider)) {
       found = `models: ${describeModels(provider)}.`;
     } else {
       // Read what the gateway serves, so the picker shows exactly that.
@@ -1734,8 +1995,7 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
     if (!ctx) return (await this.ensureAgy(`${p.name}:`)) ? this.checkGoogle(p) : false;
     const r = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: `Checking ${p.name}…` }, () => agyModels(ctx));
     if (r.signedIn) {
-      await this.save(this.list().map((x) => x.id === p.id ? { ...x, googleModels: r.models } : x));
-      this.onDidChange.fire();
+      await this.storeGoogleModels(p.id, r.models);
       log(`provider ${p.name}: Google AI signed in — ${r.models.map((m) => m.id).join(', ')}`);
       vscode.window.showInformationMessage(`${p.name}: signed in · ${r.models.length} models (${r.models.map((m) => m.name).join(', ')}).`);
       return true;
@@ -1765,7 +2025,7 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
   }
 
   private async setGoogleHome(p: Provider, mode: 'own' | 'shared'): Promise<void> {
-    const updated = { ...p, googleHome: mode, googleModels: undefined, googleImages: undefined };
+    const updated = { ...p, googleHome: mode, googleModels: undefined, googleModelsAt: undefined, googleImages: undefined };
     await this.save(this.list().map((x) => x.id === p.id ? updated : x));
     const ack = this.state.get<Record<string, boolean>>('claudeProfiles.googleSharedAck', {});
     if (mode === 'shared') ack[p.id] = true;
@@ -2174,6 +2434,95 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
   }
 
   /**
+   * Z.ai's model slots, picked from its own list: newest first, pre-5 GLMs after
+   * a separator, plus free text and "keep current". Whatever is chosen is stored
+   * with the `[1m]` marker Claude Code needs for the 1M window (a marker the
+   * user typed is kept). Fable stays unset — Z.ai serves no such slot. Undefined
+   * when cancelled, so nothing changes.
+   */
+  private async pickZaiModels(p: Provider): Promise<Provider['models'] | undefined> {
+    const models = { ...(p.models ?? {}) };
+    const list = zaiModelList(p); // newest first
+    const isLegacy = (id: string) => zaiVersion(id)[0] < 5;
+    const strip1m = (id: string) => id.replace(/\[1m\]$/i, '');
+    for (const family of ['opus', 'sonnet', 'haiku'] as Family[]) {
+      const current = models[family];
+      type Pick = vscode.QuickPickItem & { model?: string; keep?: boolean; other?: boolean };
+      const row = (m: ZaiModel): Pick => ({
+        label: m.name,
+        description: current && m.id === strip1m(current) ? `${m.id} · current` : m.id,
+        model: m.id,
+      });
+      const older = list.filter((m) => isLegacy(m.id));
+      const picked = await vscode.window.showQuickPick(
+        [
+          ...list.filter((m) => !isLegacy(m.id)).map(row),
+          ...(older.length
+            ? [{ label: 'older models', kind: vscode.QuickPickItemKind.Separator }, ...older.map(row)]
+            : []),
+          ...(current ? [{ label: '$(check) Keep current', description: current, keep: true }] : []),
+          { label: '$(edit) Other…', description: 'a model id as Z.ai names it', other: true },
+        ] as Pick[],
+        {
+          title: `${p.name}: ${family} model`,
+          placeHolder: 'Newest first · the [1m] 1M-window marker is added for you',
+          matchOnDescription: true,
+        }
+      );
+      if (!picked) return undefined; // Esc: change nothing at all
+      if (picked.keep) continue;
+      if (picked.other) {
+        const typed = await vscode.window.showInputBox({
+          title: `${p.name}: ${family} model`,
+          prompt: 'A GLM model id as Z.ai names it, e.g. glm-5.4 — the [1m] 1M-window marker is added for you',
+          validateInput: (v) => (/^glm-[a-z0-9.-]+(?:\[1m\])?$/i.test(v.trim()) ? undefined : 'A GLM model id, e.g. glm-5.4'),
+        });
+        if (typed === undefined) return undefined;
+        const id = typed.trim();
+        models[family] = /\[1m\]$/i.test(id) ? id : `${id}[1m]`;
+      } else {
+        models[family] = `${picked.model}[1m]`;
+      }
+    }
+    return models;
+  }
+
+  /**
+   * After a refresh that found a newer main GLM than the one in the provider's
+   * opus/sonnet slots: offer it — for the slots, and as a worker next to the
+   * ones already enabled. `p` is the provider as refreshed (its list) with its
+   * slots and workers still as they were; `updated` takes the accepted changes.
+   * Never changes anything on its own, and saved role chains are left alone
+   * (template chains pick the new model up by themselves).
+   */
+  private async offerZaiNewest(p: Provider, updated: Provider): Promise<void> {
+    const main = zaiMain(zaiModelList(p));
+    if (!main) return;
+    const strip1m = (id: string) => id.replace(/\[1m\]$/i, '');
+    const slots = [p.models?.opus, p.models?.sonnet].filter((v): v is string => Boolean(v)).map(strip1m);
+    if (slots.length === 0 || slots.includes(main.id)) return;
+    const pick = await vscode.window.showInformationMessage(
+      `${p.name}: Z.ai now lists ${main.name} (${main.id}), newer than the model in its opus and sonnet slots. Use it for opus and sonnet?`,
+      `Use ${main.id} for opus and sonnet`,
+      'Keep'
+    );
+    if (pick === `Use ${main.id} for opus and sonnet`) {
+      updated.models = { ...p.models, opus: `${main.id}[1m]`, sonnet: `${main.id}[1m]` };
+    }
+    if (!p.workers?.length || p.workers.includes(main.id)) return;
+    const add = await vscode.window.showInformationMessage(
+      `Also let the lead use ${main.id} as a worker${p.agentWorkers?.length ? ' (and for agent tasks)' : ''}? ` +
+        `Role chains you saved keep their entries; the defaults pick it up.`,
+      'Add as worker',
+      'Keep'
+    );
+    if (add === 'Add as worker') {
+      updated.workers = [...p.workers, main.id];
+      if (p.agentWorkers?.length) updated.agentWorkers = [...p.agentWorkers, main.id];
+    }
+  }
+
+  /**
    * GPT models for chat windows on an OpenAI API key: which appear in Claude
    * Code's model picker, and which one it uses by default. Through the local
    * LiteLLM proxy, billed to the key. Undefined when cancelled.
@@ -2225,9 +2574,10 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
   }
 
   /**
-   * Which of a provider's models the window's AI may consult, and which of those
+   * Which of a provider's models the window's AI may consult, which of those
    * may also run agent tasks — each new one confirmed, saying what it means for
-   * this kind of provider. Undefined when cancelled.
+   * this kind of provider — and last the thinking level of each. Undefined when
+   * cancelled.
    */
   private async pickWorkers(target: Provider): Promise<Provider | undefined> {
     const updated: Provider = { ...target };
@@ -2275,6 +2625,7 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
     const agentOn = new Set((target.agentWorkers ?? []).filter((m) => models.includes(m)));
     if (models.length === 0) {
       updated.agentWorkers = undefined;
+      updated.workerEfforts = undefined;
       return updated;
     }
     const agentPick = await vscode.window.showQuickPick(
@@ -2312,7 +2663,73 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
       if (ok !== 'Allow agent tasks') agents.splice(0, agents.length, ...[...agentOn]);
     }
     updated.agentWorkers = agentPick === undefined ? [...agentOn] : agents.length > 0 ? agents : undefined;
+    // Thinking levels are the step after that. Backing out of it keeps the
+    // levels as they were; a worker that is gone takes its level with it.
+    const before = keptEfforts(target.workerEfforts, models);
+    const efforts = await this.pickEfforts(target.name, providerEffortPicks(target, updated.agentWorkers ?? [], before));
+    updated.workerEfforts = efforts ?? before;
     return updated;
+  }
+
+  /**
+   * The thinking level each of the given workers runs at by default: a list of
+   * the workers with their current level — pick one to change it — until Done.
+   * Only workers that report what they take are listed; none can, and the step
+   * is skipped. The levels as edited, or undefined when the user backed out
+   * (Esc), so everything stays as it was before this step.
+   */
+  private async pickEfforts(name: string, picks: EffortPick[]): Promise<Record<string, Effort> | undefined> {
+    const offered = picks.filter((p) => p.levels.length > 0);
+    if (offered.length === 0) return {};
+    const levels: Record<string, Effort> = {};
+    for (const p of offered) if (p.effort) levels[p.model] = p.effort;
+    type Row = vscode.QuickPickItem & { pick?: EffortPick };
+    for (;;) {
+      const row = await vscode.window.showQuickPick<Row>(
+        [
+          { label: '$(check) Done', description: 'keep these levels', detail: 'A role with a level of its own always uses that one' },
+          ...offered.map((p) => ({
+            label: p.agent ? `${p.model} (+agent)` : p.model,
+            description: levels[p.model] ?? 'Default',
+            detail: p.via,
+            pick: p,
+          })),
+        ],
+        {
+          title: `${name}: thinking level for its workers`,
+          placeHolder: "Each worker's default when no role sets one. Pick a worker to change it; Esc keeps the levels as they were.",
+        }
+      );
+      if (!row) return undefined;
+      if (!row.pick) return levels;
+      const p = row.pick;
+      const level = await vscode.window.showQuickPick<vscode.QuickPickItem & { effort?: Effort }>(
+        [
+          { label: '$(circle-small) Default', description: 'the role decides; none when called directly' },
+          ...p.levels.map((effort) => ({
+            label: effort,
+            description: [
+              levels[p.model] === effort ? 'current' : '',
+              // On the Messages API the level is a thinking budget — and low is none.
+              p.budget && effort === 'low'
+                ? p.agent
+                  ? "no thinking in answers; Claude Code's own low in agent tasks"
+                  : 'thinking off'
+                : p.budget
+                  ? `${THINKING_BUDGET[effort].toLocaleString('en-US')} tokens of thinking${p.agent ? `; Claude Code's own ${effort} in agent tasks` : ''}`
+                  : '',
+            ]
+              .filter(Boolean)
+              .join(' · '),
+            effort,
+          })),
+        ],
+        { title: `${name}: ${p.model} — thinking level`, placeHolder: 'Esc goes back to the workers, unchanged.' }
+      );
+      if (!level) continue;
+      if (level.effort) levels[p.model] = level.effort;
+      else delete levels[p.model];
+    }
   }
 
   async editInteractive(): Promise<void> {
@@ -2322,7 +2739,9 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
       [
         {
           label: '$(account) Anthropic login (this account)',
-          description: this.loginWorkers().length ? `workers: ${this.loginWorkers().join(', ')}` : 'workers: off',
+          description: this.loginWorkers().length
+            ? `workers: ${this.loginWorkers().map((m) => workerMark(m, false, this.loginEfforts()[m])).join(', ')}`
+            : 'workers: off',
           provider: undefined as Provider | undefined,
           id: LOGIN,
         },
@@ -2347,7 +2766,7 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
       {
         label: '$(organization) Workers',
         description: target.workers?.length
-          ? target.workers.map((m) => (target.agentWorkers?.includes(m) ? `${m} (+agent)` : m)).join(', ')
+          ? target.workers.map((m) => workerMark(m, target.agentWorkers?.includes(m), asEffort(target.workerEfforts?.[m]))).join(', ')
           : 'off',
         detail: "Let this window's AI consult this provider's models for focused tasks (answers only)",
         action: 'workers',
@@ -2362,7 +2781,12 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
         isGoogle(target)
           ? [
               { label: '$(pulse) Test connection', description: 'sign-in and models only — no prompt', action: 'test' },
-              { label: '$(organization) Workers', description: target.workers?.join(', ') || 'off', action: 'workers' },
+              {
+                label: '$(organization) Workers',
+                description: target.workers?.length ? target.workers.map((m) => workerMark(m, target.agentWorkers?.includes(m), asEffort(target.workerEfforts?.[m]))).join(', ') : 'off',
+                detail: "Let this window's AI consult Google AI, or have it run edit-only agent tasks",
+                action: 'workers',
+              },
               { label: '$(refresh) Refresh models', description: `${target.googleModels?.length ?? 0} families`, action: 'googlemodels' },
               { label: '$(account) Sign in to Google AI', description: sharesUserGoogle(target) ? "this host's shared sign-in" : 'its own sign-in', action: 'signin' },
               { label: sharesUserGoogle(target) ? '$(shield) Give it its own sign-in' : "$(account) Use this host's Google AI sign-in instead", action: 'googlehome' },
@@ -2375,7 +2799,7 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
               {
                 label: '$(organization) Workers',
                 description: target.workers?.length
-                  ? target.workers.map((m) => (target.agentWorkers?.includes(m) ? `${m} (+agent)` : m)).join(', ')
+                  ? target.workers.map((m) => workerMark(m, target.agentWorkers?.includes(m), asEffort(target.workerEfforts?.[m]))).join(', ')
                   : 'off',
                 detail: "Let this window's AI consult Codex, or have it run agent tasks",
                 action: 'workers',
@@ -2425,7 +2849,8 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
             action: 'models',
           },
           // Non-Claude models through the proxy, and the model list itself, only
-          // where the models come from the gateway's list (not Z.ai's fixed GLM).
+          // where the models come from the gateway's list; Z.ai keeps its own
+          // list refresh, without the proxy extras.
           ...(readsCatalog(target)
             ? [
                 {
@@ -2447,7 +2872,17 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
                   action: 'refresh' as Action,
                 },
               ]
-            : []),
+            : target.preset === 'zai'
+              ? [
+                  {
+                    label: '$(refresh) Refresh model list',
+                    description: target.zaiModelsAt
+                      ? `${target.zaiModels?.length ?? 0} GLM models, read ${new Date(target.zaiModelsAt).toLocaleString()}`
+                      : 'not read yet',
+                    action: 'refresh' as Action,
+                  },
+                ]
+              : []),
           {
             label: `$(beaker) ${target.disableBetas ? 'Send' : 'Stop sending'} experimental beta headers`,
             description: target.disableBetas ? 'currently off' : 'currently on',
@@ -2465,7 +2900,7 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
       case 'workers': {
         const picked = await this.pickWorkers(target);
         if (!picked) return;
-        Object.assign(updated, { workers: picked.workers, agentWorkers: picked.agentWorkers });
+        Object.assign(updated, { workers: picked.workers, agentWorkers: picked.agentWorkers, workerEfforts: picked.workerEfforts });
         break;
       }
       case 'signin':
@@ -2564,6 +2999,12 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
         break;
       }
       case 'models': {
+        if (target.preset === 'zai') {
+          const models = await this.pickZaiModels(target);
+          if (!models) return;
+          updated.models = Object.keys(models).length > 0 ? models : undefined;
+          break;
+        }
         if (target.catalog?.length) {
           const models = await this.pickDefaultModels(target);
           if (!models) return;
@@ -2635,6 +3076,24 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
       case 'refresh': {
         const key = await this.context.secrets.get(this.secretKey(target.id));
         if (!key) throw new Error(`No key is stored for ${target.name}. Replace its key first.`);
+        if (target.preset === 'zai') {
+          let fresh: Provider;
+          try {
+            fresh = await vscode.window.withProgress(
+              { location: vscode.ProgressLocation.Notification, title: `Reading ${target.name}'s model list…` },
+              () => this.refreshZaiModels(target, key, true)
+            );
+          } catch (err) {
+            vscode.window.showWarningMessage(
+              `${target.name}: Z.ai's model list couldn't be read — ${(err as Error).message}. The last list is kept.`
+            );
+            return;
+          }
+          Object.assign(updated, { zaiModels: fresh.zaiModels, zaiModelsAt: fresh.zaiModelsAt });
+          // `updated` carries the fresh list; its slots and workers are still the old ones.
+          await this.offerZaiNewest(updated, updated);
+          break;
+        }
         const fresh = await vscode.window.withProgress(
           { location: vscode.ProgressLocation.Notification, title: `Reading ${target.name}'s model list…` },
           () => this.refreshCatalog(target, key, true)

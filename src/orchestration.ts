@@ -150,7 +150,7 @@ export class OrchestrationPanel {
 function asWorker(o: ModelOffer): Worker {
   return {
     id: o.id, providerId: o.providerId, providerName: o.providerName, model: o.model, baseUrl: '', auth: 'bearer', note: o.note,
-    agent: o.can.agent, plan: o.plan, images: o.can.image, noShell: o.noShell, usageScope: o.usageScope,
+    agent: o.can.agent, plan: o.plan, images: o.can.image, noShell: o.noShell, usageScope: o.usageScope, effort: o.effort,
     ...(o.kind && { kind: o.kind }), ...(o.preset && { preset: o.preset }),
   };
 }
@@ -236,9 +236,11 @@ function renderInventory() {
   const acct = $('div', { class: 'card' }, $('b', {}, S.account.email || 'No signed-in account'), $('div', { class: 'muted' }, 'This window leads on: ' + S.account.login));
   const caps = (o) => [['answer', 'answers'], ['agent', 'agent tasks'], ['image', 'images'], ['vision', 'sees images']].filter(([k]) => o.can[k]).map(([, t]) => $('span', { class: 'badge' }, t));
   const status = (o) => !o.enabled ? $('span', { class: 'muted' }, 'not enabled') : $('span', {}, o.agentEnabled ? 'worker + agent tasks' : 'worker');
+  // The worker's default thinking level: for entries with none of their own, and calls that name it.
+  const level = (o) => o.effort ? $('span', { class: 'badge', title: "Its default thinking level — change it under Edit or Remove a Provider → Workers" }, 'effort ' + o.effort) : null;
   const provs = S.providers.map((p) => $('div', { class: 'card' },
     $('div', { class: 'row' }, $('b', {}, p.name), (p.usage && p.usage.plan) || p.plan ? $('span', { class: 'badge' }, (p.usage && p.usage.plan) || p.plan) : null),
-    $('table', {}, ...S.offers.filter((o) => o.providerName === p.name).map((o) => $('tr', { class: o.unavailable ? 'err' : '' }, $('td', {}, $('b', {}, o.model)), $('td', {}, ...caps(o)), $('td', {}, status(o), o.unavailable ? ' — ' + o.unavailable : '', ...o.limits.map((l) => $('div', { class: 'muted' }, l)))))),
+    $('table', {}, ...S.offers.filter((o) => o.providerName === p.name).map((o) => $('tr', { class: o.unavailable ? 'err' : '' }, $('td', {}, $('b', {}, o.model)), $('td', {}, ...caps(o)), $('td', {}, status(o), ' ', level(o), o.unavailable ? ' — ' + o.unavailable : '', ...o.limits.map((l) => $('div', { class: 'muted' }, l)))))),
     p.usage ? $('div', {}, ...p.usage.windows.map((x) => $('div', { class: 'row' }, $('span', { class: 'muted' }, x.label), $('div', { class: 'track' }, $('div', { class: 'bar', style: 'width:' + Math.min(100, x.usedPct) + '%' })), $('span', { class: x.usedPct >= 90 ? 'warn' : '' }, Math.round(x.usedPct) + '%'), x.resetsAt ? $('span', { class: 'muted' }, 'resets in ' + until(x.resetsAt)) : null)), $('div', { class: 'muted' }, p.usage.source)) : $('div', { class: 'muted' }, p.name === 'Anthropic login' ? "No usage report from Claude Code yet — it caches one as you use it (/usage)." : 'No plan usage reported.')));
   inv.replaceChildren($('div', { class: 'grid' }, acct, ...provs),
     S.offers.length ? null : $('p', {}, 'No providers yet. ', $('a', { onclick: () => vscode.postMessage({ type: 'command', id: 'cppo.editProvider' }) }, 'Enable workers'), ' on a provider, or ', $('a', { onclick: () => vscode.postMessage({ type: 'command', id: 'cppo.addProvider' }) }, 'add one'), '.'));
@@ -260,7 +262,7 @@ function renderRoles() {
     const rows = role.chain.map((e, i) => $('tr', {},
       $('td', { class: 'muted' }, String(i + 1) + '.'),
       $('td', {}, $('select', { onchange: (ev) => { e.worker = ev.target.value; changed(); } }, ...eligible.map((o) => $('option', { value: o.id, selected: o.id === e.worker }, label(o))), eligible.some((o) => o.id === e.worker) ? null : $('option', { value: e.worker, selected: true }, e.worker + ' (gone — remove it)'))),
-      $('td', {}, $('select', { onchange: (ev) => { e.effort = ev.target.value || undefined; changed(); } }, $('option', { value: '' }, 'model default'), ...S.efforts.map((x) => $('option', { value: x, selected: x === e.effort }, x)))),
+      $('td', {}, $('select', { onchange: (ev) => { e.effort = ev.target.value || undefined; changed(); } }, $('option', { value: '' }, 'worker default'), ...S.efforts.map((x) => $('option', { value: x, selected: x === e.effort }, x)))),
       $('td', {}, $('button', { class: 'icon', title: 'Up', disabled: i === 0, onclick: () => { role.chain.splice(i - 1, 0, role.chain.splice(i, 1)[0]); changed(); } }, '↑'), $('button', { class: 'icon', title: 'Down', disabled: i === role.chain.length - 1, onclick: () => { role.chain.splice(i + 1, 0, role.chain.splice(i, 1)[0]); changed(); } }, '↓'), $('button', { class: 'icon', title: 'Remove', onclick: () => { role.chain.splice(i, 1); changed(); } }, '✕'))));
     const unused = eligible.filter((o) => !role.chain.some((e) => e.worker === o.id));
     const served = S.served[def.id] || { order: [], skipped: [] };

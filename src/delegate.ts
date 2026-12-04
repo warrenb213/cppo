@@ -57,6 +57,12 @@ export interface Worker {
   plan?: boolean;
   /** Codex or Google AI: the reasoning efforts the model takes. */
   efforts?: string[];
+  /**
+   * The worker's default thinking level (roles.ts Effort), set with its workers
+   * in the Workers flow. A role-chain entry with a level of its own wins; a call
+   * that names the worker runs at this one.
+   */
+  effort?: Effort;
   /** Codex or Google AI: the account can generate images (2D art). */
   images?: boolean;
   /** Agent tasks on this worker can't run commands. */
@@ -75,6 +81,8 @@ export interface WorkerSource {
   /** Google AI's own CLI and sign-in, and its current model catalog. */
   googleContext(providerId: string): Promise<AgyContext | undefined>;
   googleModels(providerId: string): AgyModel[];
+  /** Re-read this provider's model list with the free `agy models` command. */
+  refreshGoogleModels(providerId: string): Promise<AgyModel[]>;
   /** The roles the user set (orchestration panel); undefined = the template. */
   rolePolicy(): RolePolicy | undefined;
   /** This account's Claude Code directories and email — where Claude Code caches its plan usage. */
@@ -465,7 +473,7 @@ export class DelegateServer implements vscode.Disposable {
       },
       {
         name: 'list_workers',
-        description: 'List the worker models the user enabled, with what each is good for and whether agent tasks can run commands (Google AI is edit-only).',
+        description: 'List the worker models the user enabled, with what each is good for, the thinking level (effort) each runs at when called by name, and whether agent tasks can run commands (Google AI is edit-only).',
         inputSchema: { type: 'object', properties: {} },
       },
       {
@@ -635,7 +643,7 @@ export class DelegateServer implements vscode.Disposable {
     }
     if (name === 'list_workers') {
       const ws = this.source.workers();
-      return text(ws.map((w) => `- ${w.id}: ${w.note} (${w.providerName}, model ${w.model})${w.agent ? w.noShell ? ' — agent tasks: edit-only, no shell; the lead runs checks' : ' — agent tasks: edits and commands' : ''}`).join('\n') || 'No workers are enabled.');
+      return text(ws.map((w) => `- ${w.id}: ${w.note} (${w.providerName}, model ${w.model}${w.effort ? `, effort: ${w.effort}` : ''})${w.agent ? w.noShell ? ' — agent tasks: edit-only, no shell; the lead runs checks' : ' — agent tasks: edits and commands' : ''}`).join('\n') || 'No workers are enabled.');
     }
     if (name === 'provider_usage') return text(await this.usageReport());
     if (this.agents && ['start_task', 'wait_task', 'cancel_task', 'apply_task_changes', 'list_tasks'].includes(name)) {
@@ -668,7 +676,7 @@ export class DelegateServer implements vscode.Disposable {
           return text(
             `${r.queued ? 'Queued' : 'Started'} task ${r.id} on ${w.id}${after ? `, building on ${after}` : ''}` +
               `${r.queued ? (after ? ` — it starts when ${after} is done` : ' — it starts when a slot frees') : ''}. ` +
-              `${routed.role ? ` Role ${routed.role}${effort ? `, effort ${effort}` : ''}${passed.length ? ` (${passed.join('; ')})` : ''}.` : ''}` +
+              `${routed.role ? ` Role ${routed.role}${effort ? `, effort ${effort}` : ''}${passed.length ? ` (${passed.join('; ')})` : ''}.` : effort ? `At effort ${effort}. ` : ''}` +
               ` Don't end your turn while it runs: call wait_task with task_id "${r.id}" now (it waits up to 4 minutes) and keep calling it until the task is done, then review the diff and apply or report it.${r.note ? `\n\nSnapshot: ${r.note}` : ''}`
           );
         }
@@ -699,7 +707,7 @@ export class DelegateServer implements vscode.Disposable {
       const { worker: w, effort } = routed.order[i];
       const r = await this.consultOnce(w, effort, task, context, maxTokens, caller, routed.role);
       if ('answer' in r) {
-        const via = routed.role ? ` · role ${routed.role}${effort ? `, effort ${effort}` : ''}` : '';
+        const via = routed.role ? ` · role ${routed.role}${effort ? `, effort ${effort}` : ''}` : effort ? ` · effort ${effort}` : '';
         return text(`${r.answer || '(empty answer)'}\n\n— ${w.id}${via} · ${r.meta}${notes.length ? `\n(${notes.join('; ')})` : ''}`);
       }
       notes.push(`${w.id} failed: ${r.error}`);
@@ -712,8 +720,12 @@ export class DelegateServer implements vscode.Disposable {
   }
 
   /**
-   * Who serves a call: the worker named, or — for a `role` — its chain in the
-   * order it would be tried now (roles.ts), with the entries passed over and why.
+   * Who serves a call and at what effort: the worker named, at its default
+   * level, or — for a `role` — its chain in the order it would be tried now
+   * (roles.ts; an entry's own level, else its worker's default), with the
+   * entries passed over and why. Every runner takes it from there: Claude
+   * Code's --effort, the Messages API thinking budget, Codex's
+   * model_reasoning_effort, Google AI's effort slug.
    */
   private async route(
     args: Json,
@@ -727,7 +739,7 @@ export class DelegateServer implements vscode.Disposable {
         const ids = ws.filter((x) => kind === 'answer' || x.agent).map((x) => x.id);
         return { error: `No ${kind === 'agent' ? 'agent-task ' : ''}worker "${String(args.worker ?? '')}". Pass \`role\` (see list_roles) or one of: ${ids.join(', ') || 'none'}.` };
       }
-      return { order: [{ worker: w }], skipped: [] };
+      return { order: [{ worker: w, effort: w.effort }], skipped: [] };
     }
     const def = roleDef(roleId);
     if (!def) return { error: `No role "${roleId}". Roles: ${CATALOG.map((r) => r.id).join(', ')}.` };
@@ -776,6 +788,10 @@ export class DelegateServer implements vscode.Disposable {
         if (!codex.has(w.providerId)) codex.set(w.providerId, Boolean(await this.source.codexContext(w.providerId)));
         if (!codex.get(w.providerId)) out.set(w.id, 'Codex not available (no `codex` on this host, or no key)');
       } else if (w.kind === 'google') {
+        if (!this.source.googleModels(w.providerId).some((m) => m.id === w.model)) {
+          out.set(w.id, `${w.model} is no longer offered by Google AI — pick a current model under Workers`);
+          continue;
+        }
         const ctx = await this.source.googleContext(w.providerId);
         if (!ctx) out.set(w.id, 'Google AI not available (no `agy` on this host)');
         else if (!await this.googleSignedIn(w.providerId, ctx)) out.set(w.id, 'Google AI is not signed in');
@@ -807,6 +823,9 @@ export class DelegateServer implements vscode.Disposable {
       if (!ctx) return { error: `Codex isn't available for ${w.providerName}: no \`codex\` on this host, or no stored API key` };
       run = () => callCodexWorker(ctx, w.model, WORKER_SYSTEM, task, context, CALL_TIMEOUT_MS, clampEffort(effort, w.efforts));
     } else if (w.kind === 'google') {
+      if (!this.source.googleModels(w.providerId).some((m) => m.id === w.model)) {
+        return { error: `${w.model} is unavailable — no longer offered by Google AI — pick a current model under Workers` };
+      }
       const ctx = await this.source.googleContext(w.providerId);
       if (!ctx) return { error: `Google AI isn't available for ${w.providerName}: no \`agy\` on this host` };
       if (!await this.googleSignedIn(w.providerId, ctx)) return { error: 'Google AI is not signed in' };
@@ -833,9 +852,21 @@ export class DelegateServer implements vscode.Disposable {
       log(`workers: ${w.id} answered${caller === 'agent' ? ' an agent task' : ''}${role ? ` (role ${role})` : ''} in ${r.ms} ms (${r.inputTokens ?? '?'} in / ${r.outputTokens ?? '?'} out tokens)`);
       return { answer: r.text, meta: `${r.ms} ms · ${r.inputTokens ?? '?'} in / ${r.outputTokens ?? '?'} out tokens` };
     } catch (err) {
-      consult.error = (err as Error).message;
-      log(`workers: ${w.id} failed — ${(err as Error).message}`);
-      return { error: (err as Error).message };
+      let message = (err as Error).message;
+      if (w.kind === 'google' && /is not recognized as a known model|invalid model selection/i.test(message)) {
+        // Refresh once, without another prompt; the role's next entry handles fallback.
+        const reason = `Google AI model ${w.model} is unavailable: agy rejected its model selection.`;
+        try {
+          const models = await this.source.refreshGoogleModels(w.providerId);
+          message = `${reason} Models now available: ${models.map((m) => m.id).join(', ') || 'none'}. Pick a current model under Workers.`;
+        } catch (refreshErr) {
+          log(`workers: ${w.id}: Google AI model refresh failed — ${(refreshErr as Error).message}`);
+          message = `${reason} Could not refresh ${w.providerName}'s model list — use Refresh models under "Edit or Remove a Provider".`;
+        }
+      }
+      consult.error = message;
+      log(`workers: ${w.id} failed — ${message}`);
+      return { error: message };
     } finally {
       busy.dispose();
       this.onDidConsult.fire(consult);

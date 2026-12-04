@@ -169,47 +169,53 @@ function signInPrompt(text: string): boolean {
 
 /** One model family and its actual effort slugs from `agy models`; no invented fallback catalog. */
 export interface AgyModel {
-  /** Family, for example gemini-4-argon. */
+  /** Family, for example gemini-4-neon. */
   id: string;
   name: string;
   note: string;
-  /** Available subset, ordered low, medium, high. */
+  /** Available subset, ordered low, medium, high, xhigh, max; empty for a single slug. */
   efforts: string[];
-  /** Effort to agy slug. */
+  /** Effort to agy slug; the empty key holds a slug with no effort. */
   slugs: Record<string, string>;
   vendor: 'gemini' | 'claude' | 'gpt' | 'other';
   usageScope: 'gemini' | 'third-party';
 }
 
-const efforts = ['low', 'medium', 'high'];
+const efforts = ['low', 'medium', 'high', 'xhigh', 'max'];
 
 /** Parse tab-separated slug/display-name lines and group their effort variants. */
 export function parseAgyModels(stdout: string): AgyModel[] {
   const models = new Map<string, AgyModel>();
   for (const line of stdout.split(/\r?\n/)) {
-    const match = /^([\w.-]+)-(low|medium|high)\t(.+?)\s+\((?:Low|Medium|High)\)\s*$/i.exec(line.trim());
+    const match = /^([\w.-]+)\t(.+?)\s*$/.exec(line.trim());
     if (!match) continue;
-    const [, id, rawEffort, name] = match;
-    const effort = rawEffort.toLowerCase();
+    const [, slug, display] = match;
+    const variant = /^(.+)-(low|medium|high|xhigh|max)$/i.exec(slug);
+    const id = variant?.[1] ?? slug;
+    const effort = variant?.[2].toLowerCase() ?? '';
+    const name = display.replace(/\s+\((?:low|medium|high|xhigh|max)\)$/i, '');
     let model = models.get(id);
     if (!model) {
       const vendor = id.startsWith('gemini') ? 'gemini' : id.startsWith('claude') ? 'claude' : id.startsWith('gpt') ? 'gpt' : 'other';
+      const orchestrator = /\([^)]+\)$/.exec(name)?.[0];
       const note = vendor === 'gemini'
-        ? /argon/.test(id) ? "Google's frontier Gemini model" : /flash/.test(id) ? 'Fast and cheap Gemini model' : 'Gemini through the Google AI plan'
+        ? /^gemini-pro-orchestrator(?:-|$)/.test(id) ? `Google's agent orchestrator model${orchestrator ? ` ${orchestrator}` : ''}`
+        : /flash/.test(id) ? 'Fast and cheap Gemini model' : 'Gemini through the Google AI plan'
         : vendor === 'claude' ? `Anthropic's Claude ${/opus/.test(id) ? 'Opus' : /sonnet/.test(id) ? 'Sonnet' : 'model'} through the Google AI plan`
         : vendor === 'gpt' ? 'GPT through the Google AI plan' : 'Available through the Google AI plan';
       model = { id, name, note, efforts: [], slugs: {}, vendor, usageScope: vendor === 'gemini' ? 'gemini' : 'third-party' };
       models.set(id, model);
     }
-    model.slugs[effort] = `${id}-${effort}`;
+    model.slugs[effort] = slug;
     model.efforts = efforts.filter((e) => model!.slugs[e]);
   }
   return [...models.values()];
 }
 
-/** Choose the nearest supported effort, defaulting to medium; xhigh/max clamp to high. */
+/** Choose the nearest supported effort, defaulting to medium; max takes the highest available. */
 export function agySlug(model: AgyModel, effort = 'medium'): string {
-  const requested = efforts.indexOf(effort === 'xhigh' || effort === 'max' ? 'high' : effort);
+  if (!model.efforts.length && model.slugs['']) return model.slugs[''];
+  const requested = efforts.indexOf(effort);
   const target = requested < 0 ? 1 : requested;
   const supported = efforts.filter((e) => model.slugs[e]);
   supported.sort((a, b) => Math.abs(efforts.indexOf(a) - target) - Math.abs(efforts.indexOf(b) - target));

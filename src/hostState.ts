@@ -40,6 +40,8 @@ const KEYS = [
   'claudeProfiles.hostId',
   /** Claude models on each account's own Anthropic login enabled as workers, by email. */
   'claudeProfiles.loginWorkers',
+  /** The thinking level of each account's login workers (roles.ts Effort): email → model → level. */
+  'claudeProfiles.loginWorkerEfforts',
   /** Set once this host's existing account stores were sorted into created vs adopted (accounts.ts). */
   'claudeProfiles.storesClassified',
   /** Roles and their fallback chains (roles.ts), by account email. */

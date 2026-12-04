@@ -227,6 +227,8 @@ export class StatusBarManager implements vscode.Disposable {
         !isSaved ? '[$(save) Save this account](command:cppo.captureAccount "Save it so you can switch back to it later")' : '',
         hasOthers ? '[$(arrow-swap) Switch account](command:cppo.switchAccount "Pick another account for this window")' : '',
         '[$(credit-card) Switch provider](command:cppo.switchProvider "Bill this window to its Anthropic login, an Anthropic API key, or a gateway such as Poe")',
+        // For when something here is stuck: agent tasks keep running through it.
+        '[$(refresh) Restart extension](command:cppo.restartExtensionHost "Start this window\'s extensions again — Claude Code reconnects; agent tasks keep running")',
         tasks?.lines.length
           ? '[$(checklist) Agent tasks](command:cppo.showAgentTasks "Open a task\'s log or patch, or cancel it")'
           : '',
@@ -256,7 +258,7 @@ export class StatusBarManager implements vscode.Disposable {
               .map((w) => {
                 const n = this.transcripts?.count(w.id) ?? 0;
                 const link = `[${w.id}](command:cppo.showWorkerTranscripts?${encodeURIComponent(JSON.stringify([w.id]))} "Its tasks and consultations in this window")`;
-                return `${link}${w.kind === 'google' ? ' (Google AI plan; edit-only)' : ''}${n ? ` (${n})` : ''}${w.agent ? ' _(+agent tasks)_' : ''}`;
+                return `${link}${w.kind === 'google' ? ' (Google AI plan; edit-only)' : ''}${n ? ` (${n})` : ''}${w.agent ? ' _(+agent tasks)_' : ''}${w.effort ? ` _(effort ${w.effort})_` : ''}`;
               })
               .join(', ')}`
           : '',
@@ -292,6 +294,8 @@ export class StatusBarManager implements vscode.Disposable {
         this.registry.listUniqueByEmail().length > 0
           ? '[$(arrow-swap) Switch account](command:cppo.switchAccount "Use one of your saved accounts in this window")'
           : '',
+        // Signed out can also mean a host out of step with what's on disk: restart it from here.
+        '[$(refresh) Restart extension](command:cppo.restartExtensionHost "Start this window\'s extensions again — Claude Code reconnects; agent tasks keep running")',
       ]);
       this.item.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
     } else {
