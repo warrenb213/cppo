@@ -3,15 +3,15 @@ sequenceDiagram
   participant L as Lead
   participant T as Agent tasks
   participant G as git
-  participant R as Worker run (Claude Code or Codex)
+  participant R as Worker run (Claude Code, Codex or agy)
   L->>T: start_task(worker, task, context, include?, minutes?, after?)
   T->>G: snapshot HEAD + uncommitted changes<br/>(temporary index, within budgets)
   T->>G: worktree add (LFS files stay pointers)
   T->>T: link node_modules, .venv … · fresh config · key in env only
   T-->>L: task_id
-  T->>R: start (auto mode, or Codex's sandbox), told its limits
+  T->>R: start (auto mode, Codex's sandbox, or agy edit-only<br/>and confined), told its limits
   loop while it works
-    R->>R: edit files · run builds and tests
+    R->>R: edit files · run builds and tests<br/>(team mode: helper agents in parallel)
     R-->>T: messages and tool calls (live transcript)
     L->>T: wait_task(task_id), up to 240 s a call
     T-->>L: still running: turns, last action

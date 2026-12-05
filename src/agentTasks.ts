@@ -9,8 +9,8 @@ import { log } from './log';
 import { MCP_CALL_TIMEOUT_MS } from './delegate';
 import { claudeShellArgs } from './cli';
 import { fence, details, clip } from './transcripts';
-import { AgyContext, AgyModel, AgyEvent, AgyDenied, agyAgentArgs, agyPermissions, agyPromptArgs, agyRunEnv, agySlug, collectAgyImages, deniedOf, describeDenied, parseAgyLine, removeAgyMcpConfig, writeAgyMcpConfig } from './agy';
-import { AGENT_DISABLED, CodexContext, CodexEvent, codexShellArgs } from './codex';
+import { AgyContext, AgyModel, AgyEvent, AgyDenied, agyAgentArgs, agyConfinedSettings, agyPromptArgs, agyRunEnv, agySlug, collectAgyImages, collectAgyUsage, deniedOf, describeDenied, parseAgyLine, removeAgyMcpConfig, writeAgyMcpConfig, writeAgySettings } from './agy';
+import { AGENT_DISABLED, CodexContext, CodexEvent, CodexTeamUsage, codexShellArgs, collectCodexTeamUsage } from './codex';
 import { clampEffort, Effort } from './roles';
 import { killSession, LIMIT_SNIPPET, sessionPids } from './proc';
 
@@ -67,6 +67,14 @@ interface Task {
   worker: string;
   task: string;
   context?: string;
+  /** Explicitly allowed to coordinate several agents on the same plan and worktree. */
+  team?: boolean;
+  teamMembers?: number;
+  /** Persisted so a re-adopted Codex team can collect usage and remove its rollouts. */
+  codexHome?: string;
+  codexThreadId?: string;
+  /** Checkpointed before removing rollouts, in case the host restarts during finish. */
+  codexTeamUsage?: CodexTeamUsage;
   /** Builds on this task's result (chained tasks). */
   after?: string;
   /** Commit of the task's included changes on top of `base` — what a chained task starts from. */
@@ -112,9 +120,14 @@ interface Task {
   runner?: 'claude' | 'codex' | 'google';
   model?: string;
   /** Google stream state and the temporary consulting config owned by this run. */
-  google?: { ctx: AgyContext; mcp: boolean };
+  google?: { ctx: AgyContext; mcp: boolean; mcpOriginal?: string; servers?: string[]; slug?: string; promptDir?: string };
   conversationId?: string;
+  /** Google swarm members and invoke_subagent conversations (unique; excludes the lead). */
+  memberConversationIds?: string[];
   denied?: AgyDenied[];
+  continuations?: number;
+  refusedActions?: AgyDenied[];
+  outsideWrites?: string[];
   googleResult?: boolean;
   googleText?: Map<number, string>;
   /** Started for a role (roles.ts), at this effort. */
@@ -127,6 +140,8 @@ interface Task {
   tail?: { fd: number; offset: number; buf: string; timer?: NodeJS.Timeout };
   wall?: NodeJS.Timeout;
   idle?: NodeJS.Timeout;
+  /** Stop Google's idle swarm monitor after a result, without cancelling the task. */
+  googleResultStop?: NodeJS.Timeout;
   /** For a re-adopted run with no child handle: polls the session for liveness. */
   poll?: NodeJS.Timeout;
   /** The runner's own terminal event was seen (Claude `result`, Codex `turn.completed`, Google `result`). */
@@ -135,9 +150,20 @@ interface Task {
   killPending?: boolean;
   /** Last task.json written, so unchanged saves are free. */
   savedJson?: string;
+  /** Serializes process-close and re-adoption completion handling. */
+  ending?: boolean;
 }
 
-const MAX_RUNNING = 2;
+/**
+ * How many agent tasks run at once in this window (setting `cppo.agentTasks.maxRunning`,
+ * default 3, 1–8); the rest wait in the queue. Each running task has its own worktree
+ * and processes — builds and tests compete for CPU and memory — and tasks on one plan
+ * share its usage windows, so this stays a small number.
+ */
+export function maxRunningTasks(): number {
+  const n = vscode.workspace.getConfiguration('cppo').get<number>('agentTasks.maxRunning', 3);
+  return Number.isInteger(n) ? Math.min(8, Math.max(1, n)) : 3;
+}
 /**
  * Each run's limits. Real work (a C++ build, then fixing what it reports) runs
  * well past half an hour — two GLM runs were cut off at a 30-minute limit
@@ -223,6 +249,14 @@ function mentionedFiles(repo: string, text: string): string[] {
     }
   }
   return [...found];
+}
+
+/** Follow existing parents too, so attempts to create files through dependency links are audited. */
+function realWritePath(file: string): string {
+  try { return fs.realpathSync(file); } catch {
+    const parent = path.dirname(file);
+    return parent === file ? file : path.join(realWritePath(parent), path.basename(file));
+  }
 }
 
 function escapeRegExp(s: string): string {
@@ -395,6 +429,10 @@ export class AgentTasks implements vscode.Disposable {
   readonly onDidChange = new vscode.EventEmitter<void>();
   /** Above 0 while a saved log is replayed: render() and kill() are held back until it ends. */
   private replaying = 0;
+  /** Raising the limit starts queued tasks at once. */
+  private readonly configWatch = vscode.workspace.onDidChangeConfiguration((e) => {
+    if (e.affectsConfiguration('cppo.agentTasks.maxRunning')) void this.promote();
+  });
 
   constructor(
     /** This window's stable identity (its working dir, workdir.ts): only its own tasks are restored to it. */
@@ -431,14 +469,18 @@ export class AgentTasks implements vscode.Disposable {
     return {
       v: 1,
       id: t.id, owner: t.owner, worker: t.worker, task: t.task, context: t.context, after: t.after, result: t.result,
+      team: t.team, teamMembers: t.teamMembers, codexHome: t.codexHome, codexThreadId: t.codexThreadId,
+      codexTeamUsage: t.codexTeamUsage,
       status: t.status, repo: t.repo, base: t.base, worktree: t.worktree, started: t.started, ended: t.ended,
       minutes: t.minutes, maxTurns: t.maxTurns, role: t.role, effort: t.effort, runner: t.runner, model: t.model,
       pid: t.pid, supervisor: t.supervisor, links: t.links, snapshotNote: t.snapshotNote, error: t.error,
       cancelling: t.cancelling, applied: t.applied, report: t.report, files: t.files, stat: t.stat,
       sideEffects: t.sideEffects, patchFile: t.patchFile, costUsd: t.costUsd, inTok: t.inTok, outTok: t.outTok,
       turns: t.turns, toolUses: t.toolUses, lastText: t.lastText, lastAction: t.lastAction,
-      denied: t.denied, conversationId: t.conversationId,
-      google: t.google ? { ctx: t.google.ctx, mcp: t.google.mcp } : undefined,
+      denied: t.denied, conversationId: t.conversationId, continuations: t.continuations,
+      memberConversationIds: t.memberConversationIds,
+      refusedActions: t.refusedActions, outsideWrites: t.outsideWrites,
+      google: t.google,
       written: [...t.written],
     };
   }
@@ -493,6 +535,13 @@ export class AgentTasks implements vscode.Disposable {
         worker: typeof j.worker === 'string' ? j.worker : '?',
         task: typeof j.task === 'string' ? j.task : '',
         context: typeof j.context === 'string' ? j.context : undefined,
+        team: j.team === true,
+        teamMembers: typeof j.teamMembers === 'number' ? j.teamMembers : undefined,
+        codexHome: typeof j.codexHome === 'string' ? j.codexHome : undefined,
+        codexThreadId: typeof j.codexThreadId === 'string' ? j.codexThreadId : undefined,
+        codexTeamUsage: j.codexTeamUsage && typeof j.codexTeamUsage === 'object' &&
+          typeof (j.codexTeamUsage as CodexTeamUsage).inTok === 'number' && typeof (j.codexTeamUsage as CodexTeamUsage).outTok === 'number' &&
+          typeof (j.codexTeamUsage as CodexTeamUsage).members === 'number' ? j.codexTeamUsage as CodexTeamUsage : undefined,
         after: typeof j.after === 'string' ? j.after : undefined,
         result: typeof j.result === 'string' ? j.result : undefined,
         status,
@@ -526,10 +575,14 @@ export class AgentTasks implements vscode.Disposable {
         runner: typeof j.runner === 'string' && (['claude', 'codex', 'google'] as const).includes(j.runner as 'claude' | 'codex' | 'google') ? (j.runner as Task['runner']) : undefined,
         model: typeof j.model === 'string' ? j.model : undefined,
         google: j.google && typeof j.google === 'object' && (j.google as { ctx?: AgyContext }).ctx
-          ? { ctx: (j.google as { ctx: AgyContext; mcp?: boolean }).ctx, mcp: (j.google as { mcp?: boolean }).mcp === true }
+          ? j.google as Task['google']
           : undefined,
         conversationId: typeof j.conversationId === 'string' ? j.conversationId : undefined,
+        memberConversationIds: Array.isArray(j.memberConversationIds) ? j.memberConversationIds.filter((x): x is string => typeof x === 'string') : undefined,
         denied: Array.isArray(j.denied) ? (j.denied as AgyDenied[]) : undefined,
+        continuations: typeof j.continuations === 'number' ? j.continuations : 0,
+        refusedActions: Array.isArray(j.refusedActions) ? j.refusedActions as AgyDenied[] : undefined,
+        outsideWrites: Array.isArray(j.outsideWrites) ? j.outsideWrites.filter((x): x is string => typeof x === 'string') : undefined,
         googleText: new Map(),
         role: typeof j.role === 'string' ? j.role : undefined,
         effort: typeof j.effort === 'string' ? (j.effort as Effort) : undefined,
@@ -593,11 +646,12 @@ export class AgentTasks implements vscode.Disposable {
         } catch {
           /* no log yet */
         }
-        this.armWatchers(t, t.started + t.minutes * 60_000 - Date.now());
+        if (!(t.runner === 'google' && t.team && t.googleResult)) this.armWatchers(t, t.started + t.minutes * 60_000 - Date.now());
         this.watch(t);
+        this.stopGoogleAfterResult(t);
       } else {
         log(`agent task ${t.id}: re-attached after a restart — it finished while the window was away`);
-        void this.finish(t, null);
+        void this.endRun(t, null);
       }
       this.save(t);
     }
@@ -618,6 +672,21 @@ export class AgentTasks implements vscode.Disposable {
     }
     this.replaying++;
     try {
+      if (t.runner === 'google') {
+        t.turns = 0;
+        t.toolUses = 0;
+        t.continuations = 0;
+        t.refusedActions = [];
+        t.outsideWrites = [];
+        this.resetGoogleSegment(t);
+      } else if (t.runner === 'codex') {
+        // Replay rebuilds the lead's additive turn usage; don't add it to the saved totals again.
+        t.turns = 0;
+        t.toolUses = 0;
+        t.inTok = undefined;
+        t.outTok = undefined;
+        t.sawResult = false;
+      }
       for (const line of text.split('\n')) {
         if (line.trim()) this.onLine(t, line);
       }
@@ -719,7 +788,7 @@ export class AgentTasks implements vscode.Disposable {
         const ago = Math.max(0, Math.round((Date.now() - t.started) / 60_000));
         const ended = t.status !== 'running' && t.status !== 'queued';
         const applied = ended && t.files?.length ? (t.applied ? ' · applied' : ' · not applied') : '';
-        return `${t.id} · ${t.worker} · ${t.status} · started ${ago} min ago · ${t.turns} ${steps} · ${t.files?.length ?? 0} files${applied} — "${t.task.slice(0, 80).replace(/\s+/g, ' ')}"`;
+        return `${t.id} · ${t.worker}${t.team ? ' · team' : ''} · ${t.status} · started ${ago} min ago · ${t.turns} ${steps} · ${t.files?.length ?? 0} files${applied} — "${t.task.slice(0, 80).replace(/\s+/g, ' ')}"`;
       });
     if (!rows.length) return filter ? `No ${filter} tasks in this window.` : 'No tasks in this window yet — start_task begins one.';
     return rows.join('\n') + '\n(running: call wait_task; finished and not applied: review with wait_task, then apply_task_changes)';
@@ -735,7 +804,7 @@ export class AgentTasks implements vscode.Disposable {
       [
         `**Status:** ${t.status}${t.applied ? ' (applied)' : ''}`,
         `**Started:** ${new Date(t.started).toLocaleString()} · ${secs < 120 ? `${secs} s` : `${Math.round(secs / 60)} min`}`,
-        t.model ? `**Run by:** ${t.runner === 'google' ? 'Google AI (Antigravity, edit-only)' : t.runner === 'codex' ? 'Codex' : 'Claude Code'} on ${t.model}${t.effort ? `, effort ${t.effort}` : ''}${t.role ? ` · role ${t.role}` : ''}` : '',
+        t.model ? `**Run by:** ${t.runner === 'google' ? 'Google AI (Antigravity, edit-only)' : t.runner === 'codex' ? 'Codex' : 'Claude Code'} on ${t.model}${t.effort ? `, effort ${t.effort}` : ''}${t.role ? ` · role ${t.role}` : ''}${t.team ? ' · team' : ''}` : '',
         `**Limits:** ${t.minutes} min, ${t.maxTurns} ${t.runner === 'codex' || t.runner === 'google' ? 'steps' : 'turns'}`,
         `**${t.runner === 'codex' || t.runner === 'google' ? 'Steps' : 'Turns'}:** ${t.turns} · **tool uses:** ${t.toolUses}${t.inTok !== undefined ? ` · **tokens:** ${t.inTok.toLocaleString('en-US')} in / ${(t.outTok ?? 0).toLocaleString('en-US')} out` : ''}`,
         t.after ? `**Built on:** ${t.after}` : '',
@@ -991,8 +1060,21 @@ export class AgentTasks implements vscode.Disposable {
   async start(
     worker: string,
     task: string,
-    opts: { context?: string; after?: string; include?: string[]; minutes?: number; maxTurns?: number; role?: string; effort?: Effort } = {}
+    opts: { context?: string; after?: string; include?: string[]; minutes?: number; maxTurns?: number; role?: string; effort?: Effort; team?: boolean } = {}
   ): Promise<{ id: string; queued: boolean; note?: string }> {
+    if (opts.team) {
+      const config = vscode.workspace.getConfiguration('cppo');
+      const mode = config.get<string>('agentTasks.teamMode', 'ask');
+      if (mode === 'off') throw new Error('Team mode is off (setting cppo.agentTasks.teamMode) — start the task without team, or ask the user to allow it.');
+      if (mode !== 'allow') {
+        const choice = await vscode.window.showWarningMessage(
+          `Allow ${worker} to run this task in team mode? It runs several agents at once on the same plan, uses its quota several times faster, and all agents edit the same worktree.`,
+          { modal: true }, 'Allow this task', 'Always allow'
+        );
+        if (choice === 'Always allow') await config.update('agentTasks.teamMode', 'allow', vscode.ConfigurationTarget.Global);
+        else if (choice !== 'Allow this task') throw new Error("The user didn't allow team mode for this task. Start it without team, or ask them first.");
+      }
+    }
     const { context, after, include = [] } = opts;
     const bound = (v: number | undefined, l: { default: number; min: number; max: number }) =>
       Math.round(Math.min(Math.max(Number.isFinite(v) ? v! : l.default, l.min), l.max));
@@ -1012,7 +1094,7 @@ export class AgentTasks implements vscode.Disposable {
       id, owner: this.owner, worker, task, context, after, status: 'queued', dir, repo, base: '', worktree: path.join(dir, 'worktree'),
       started: Date.now(), turns: 0, toolUses: 0, written: new Set(), waiters: [],
       minutes: bound(opts.minutes, TASK_LIMITS.minutes), maxTurns: bound(opts.maxTurns, TASK_LIMITS.turns),
-      role: opts.role, effort: opts.effort,
+      role: opts.role, effort: opts.effort, team: opts.team === true,
     };
     const notes: string[] = [];
     const refused: string[] = [];
@@ -1059,12 +1141,13 @@ export class AgentTasks implements vscode.Disposable {
         continue;
       }
       if (pred && (pred.status === 'running' || pred.status === 'queued')) continue;
-      if ([...this.tasks.values()].filter((x) => x.status === 'running').length >= MAX_RUNNING) return;
+      if ([...this.tasks.values()].filter((x) => x.status === 'running').length >= maxRunningTasks()) return;
       if (pred) t.base = pred.result ?? pred.base;
       try {
         await this.launch(t);
       } catch (err) {
-        if (t.google?.mcp) removeAgyMcpConfig(t.worktree);
+        if (t.google?.mcp) removeAgyMcpConfig(t.worktree, t.google.mcpOriginal);
+        this.removeGoogleFiles(t);
         t.status = 'failed';
         t.error = (err as Error).message;
         t.ended = Date.now();
@@ -1104,9 +1187,10 @@ export class AgentTasks implements vscode.Disposable {
     // port and token. Consults then fail inside the agent and it carries on; the lead replaces that separately.
     let access = this.access?.();
     if (t.runner === 'google') {
-      const mcp = access ? writeAgyMcpConfig(t.worktree, access.url, access.token).created : false;
-      t.google = { ctx: spec.google!.ctx, mcp };
-      if (!mcp) access = undefined;
+      const mcp = writeAgyMcpConfig(t.worktree, t.dir, path.join(__dirname, 'agyFiles.js'), access);
+      t.google = { ctx: spec.google!.ctx, mcp: mcp.created || Boolean(mcp.original), mcpOriginal: mcp.original, servers: mcp.servers };
+      this.save(t);
+      if (!mcp.servers.includes(CONSULT_SERVER)) access = undefined;
     }
     if (t.runner === 'claude') {
       fs.writeFileSync(path.join(config, 'settings.json'), JSON.stringify(spec.settings, null, 2), { mode: 0o600 });
@@ -1132,7 +1216,23 @@ export class AgentTasks implements vscode.Disposable {
     const local = (s: string) => s.replace(repoPath, t.worktree);
     const prompt =
       `${RUN_INSTRUCTIONS}${access ? CONSULT_INSTRUCTIONS : ''}` +
-      (t.runner === 'google' ? ' You cannot run shell commands in this run (they are refused). Edit files only; do not try to build or test — say in your report which checks the lead should run.' : '') +
+      (t.runner === 'google' ? ' Shell commands are refused. Nothing outside this worktree, nor its .git folder, can be read or written; those attempts are refused.' +
+        (t.google?.servers?.includes('cppo-files')
+          ? ' To search the code and its history, use the cppo-files tools: search_files, find_files, list_dir, git_log, git_show, git_diff.'
+          : ' Search is not available in this run; read files by their exact path.') +
+        (t.team
+          ? ' This is a team task: you coordinate a swarm. Keep it small (2–4 workers), on models that fit each part. Workers can only read and edit files by exact path: they have no search, no shell and no MCP tools — ' +
+            (t.google?.servers?.includes('cppo-files')
+              ? 'find what each needs with the cppo-files tools first and give them exact file paths'
+              : "give them exact paths you've read") +
+            ", and tell them the run's limits (no shell; nothing outside this worktree). When they are done, check their edits yourself and end with the report."
+          : ' Do the work yourself in this conversation rather than in subagents, which have the same limits.') +
+        ' Edit files only; do not try to build or test — say in your report which checks the lead should run.' : '') +
+      (t.team && t.runner === 'codex'
+        ? ' This is a team task: split it into independent parts and run them in parallel with sub-agents (2–4), wait for all of them, then check their changes yourself and report what each did.'
+        : t.team && t.runner === 'claude'
+        ? ' This is a team task: split it into independent parts and run them in parallel with your Agent tool (subagents) — or the Workflow tool for a larger fan-out — keeping it to a few agents; then check their results yourself and report what each did.'
+        : '') +
       ' Git LFS files in this copy are pointer files, not their content.' +
       (t.snapshotNote ? ` ${t.snapshotNote}` : '') +
       ` You have ${t.minutes} minutes and ${t.maxTurns} ${t.runner === 'codex' || t.runner === 'google' ? 'steps' : 'turns'}. Your changes so far are kept if you run out, ` +
@@ -1172,9 +1272,7 @@ export class AgentTasks implements vscode.Disposable {
       this.save(t);
     });
     child.on('close', (code) => {
-      this.pumpFinal(t);
-      this.stopWatchers(t);
-      void this.finish(t, code);
+      void this.endRun(t, code);
     });
     t.tail = { fd: fs.openSync(path.join(t.dir, 'log.jsonl'), 'r'), offset: 0, buf: '' };
     this.armWatchers(t, t.minutes * 60_000);
@@ -1212,9 +1310,7 @@ export class AgentTasks implements vscode.Disposable {
     if (!t.child && t.pid) {
       t.poll ??= setInterval(() => {
         if (sessionPids(t.pid!).length > 0) return;
-        this.pumpFinal(t);
-        this.stopWatchers(t);
-        void this.finish(t, null); // how it ended is in the log, not an exit code
+        void this.endRun(t, null); // how it ended is in the log, not an exit code
       }, 1000);
     }
   }
@@ -1261,6 +1357,8 @@ export class AgentTasks implements vscode.Disposable {
   }
 
   private stopWatchers(t: Task): void {
+    if (t.googleResultStop) clearTimeout(t.googleResultStop);
+    t.googleResultStop = undefined;
     if (t.wall) clearTimeout(t.wall);
     t.wall = undefined;
     if (t.idle) clearInterval(t.idle);
@@ -1291,6 +1389,8 @@ export class AgentTasks implements vscode.Disposable {
     const env: NodeJS.ProcessEnv = { ...process.env };
     for (const k of Object.keys(env)) if (k.startsWith('ANTHROPIC_') || k === 'CLAUDE_CONFIG_DIR') delete env[k];
     Object.assign(env, spec.secretEnv, { CLAUDE_CONFIG_DIR: config, PYTHONDONTWRITEBYTECODE: '1', CPPO_LIMIT_S: String(t.minutes * 60 + 120) });
+    if (t.team) delete env.CLAUDE_CODE_DISABLE_WORKFLOWS;
+    else env.CLAUDE_CODE_DISABLE_WORKFLOWS = '1';
     // The Claude Code extension's binary, through a login shell (see cli.ts).
     return spawn(process.env.SHELL || '/bin/bash', claudeShellArgs(args, t.minutes * 60 + 120), {
       cwd: t.worktree,
@@ -1304,19 +1404,21 @@ export class AgentTasks implements vscode.Disposable {
    * Codex itself on its model: `codex exec` in the worktree, its sandbox limited
    * to writing there (no network for commands), approval requests reviewed
    * automatically, the user's Codex config and rules not loaded (its sign-in
-   * still is), nothing kept on disk. The workers server comes in as an MCP server
+   * still is). Team sessions stay on disk until finish collects their usage and removes them.
+   * The workers server comes in as an MCP server
    * with the restricted token, from the environment. The prompt — on stdin
    * before, which would tie the run to this host — goes in through
    * <dir>/prompt.txt, deleted once the run ends. Detached, into log.jsonl.
    */
   private spawnCodex(t: Task, ctx: CodexContext, model: string, prompt: string, access: { url: string; token: string } | undefined, logFd: number): ChildProcess {
+    t.codexHome = ctx.home;
     const mcp = `mcp_servers.${CONSULT_SERVER}`;
     const args = [
-      'exec', '--json', '--ephemeral', '--ignore-user-config', '--ignore-rules',
+      'exec', '--json', ...(t.team ? [] : ['--ephemeral']), '--ignore-user-config', '--ignore-rules',
       // --approve-for-me is the workspace-write sandbox with automatic review (it refuses --sandbox alongside).
       '--approve-for-me', '-m', model, '-C', t.worktree,
       ...(t.effort ? ['-c', `model_reasoning_effort=${JSON.stringify(clampEffort(t.effort, ctx.efforts?.[model]))}`] : []),
-      ...AGENT_DISABLED.flatMap((f) => ['--disable', f]),
+      ...AGENT_DISABLED.filter((f) => !t.team || f !== 'multi_agent').flatMap((f) => ['--disable', f]),
       ...(access
         ? ['-c', `${mcp}.url=${JSON.stringify(access.url)}`, '-c', `${mcp}.bearer_token_env_var="CPPO_WORKERS_TOKEN"`, '-c', `${mcp}.tool_timeout_sec=${Math.floor(MCP_CALL_TIMEOUT_MS / 1000)}`]
         : []),
@@ -1343,24 +1445,129 @@ export class AgentTasks implements vscode.Disposable {
   private async spawnGoogle(t: Task, google: NonNullable<AgentRunSpec['google']>, modelId: string, prompt: string, logFd: number): Promise<ChildProcess> {
     const model = google.models.find((m) => m.id === modelId);
     if (!model) throw new Error(`Google AI model ${modelId} isn't available`);
-    const env = await agyRunEnv(google.ctx, { CPPO_LIMIT_S: String(t.minutes * 60 + 120) });
-    const files = agyPromptArgs(prompt);
+    t.google!.slug = agySlug(model, t.effort);
+    const files = agyPromptArgs(prompt, t.dir, t.team ? '/swarm ' : '');
+    t.google!.promptDir = files.spillDir;
     try {
-      const child = spawn('/bin/sh', ['-c', LIMIT_SNIPPET, google.ctx.bin, ...agyAgentArgs({
-        slug: agySlug(model, t.effort), settings: agyPermissions(t.google?.mcp ? { mcpServer: CONSULT_SERVER } : undefined),
-        promptArgs: files.args, timeoutSec: t.minutes * 60,
-      })], { cwd: t.worktree, env, detached: true, stdio: ['ignore', logFd, logFd] });
-      child.on('close', () => files.cleanup());
-      return child;
+      const settingsFile = path.join(t.dir, 'agy-settings.json');
+      // It must exist during enumeration: otherwise this new sibling of the
+      // worktree/prompt directory would have no explicit file-tool deny.
+      writeAgySettings(settingsFile, {});
+      writeAgySettings(settingsFile, agyConfinedSettings({
+        read: [t.worktree, ...(t.links ?? []).map((name) => path.join(t.worktree, name)), ...(files.spillDir ? [files.spillDir] : [])],
+        write: [t.worktree], workspace: t.worktree, mcpServers: t.google?.servers,
+      }));
+      this.save(t);
+      return await this.spawnGoogleSegment(t, files.args, t.minutes * 60, logFd);
     } catch (err) {
       files.cleanup();
       throw err;
     }
   }
 
+  private async spawnGoogleSegment(t: Task, promptArgs: string[], timeoutSec: number, logFd: number, conversationId?: string): Promise<ChildProcess> {
+    const google = t.google!;
+    const env = await agyRunEnv(google.ctx, { CPPO_LIMIT_S: String(timeoutSec + 120) });
+    if (conversationId) {
+      // Write before spawning: a fast CLI must not put its result before the
+      // boundary that clears the previous segment during restart recovery.
+      fs.writeSync(logFd, JSON.stringify({ event: 'cppo_continuation' }) + '\n');
+    }
+    return spawn('/bin/sh', ['-c', LIMIT_SNIPPET, google.ctx.bin,
+      ...(conversationId ? ['--conversation', conversationId] : []),
+      ...agyAgentArgs({ slug: google.slug!, settings: path.join(t.dir, 'agy-settings.json'), promptArgs, timeoutSec }),
+    ], { cwd: t.worktree, env, detached: true, stdio: ['ignore', logFd, logFd] });
+  }
+
+  private resetGoogleSegment(t: Task): void {
+    if (t.googleResultStop) clearTimeout(t.googleResultStop);
+    t.googleResultStop = undefined;
+    t.denied = [];
+    t.googleResult = false;
+    t.sawResult = false;
+    t.googleText = new Map();
+    t.report = undefined;
+  }
+
+  /** One exit decision for a child close, a liveness poll, or restart recovery. */
+  private async endRun(t: Task, code: number | null): Promise<void> {
+    if (t.ending || t.status !== 'running') return;
+    t.ending = true;
+    this.pumpFinal(t);
+    const offset = t.tail?.offset ?? 0;
+    this.stopWatchers(t);
+    try {
+      const remaining = Math.floor((t.started + t.minutes * 60_000 - Date.now()) / 1000);
+      if (t.runner === 'google' && t.googleResult && t.denied?.length && t.conversationId && t.google?.slug &&
+          !t.cancelling && !t.error && t.turns < t.maxTurns && remaining >= 120 && (t.continuations ?? 0) < 3 &&
+          fs.existsSync(path.join(t.dir, 'agy-settings.json'))) {
+        const refused = t.denied.map(describeDenied).join(', ');
+        const prompt = `Your previous turn was stopped because this action was refused: ${refused}. ` +
+          "That isn't available in this run: no shell, nothing outside this worktree, not its .git folder" +
+          (t.google.servers?.includes('cppo-files') ? '; use the cppo-files tools to search the code and git history' : '; search is unavailable, so read files by their exact path') +
+          '. Carry on with the task from where you stopped, without that action, ' +
+          (t.team ? 'coordinate your existing swarm, check their edits yourself' : 'do the work yourself in this conversation') +
+          ', and end with your report.';
+        const logFd = fs.openSync(path.join(t.dir, 'log.jsonl'), 'a', 0o600);
+        try {
+          const child = await this.spawnGoogleSegment(t, [`-p=${prompt}`], remaining, logFd, t.conversationId);
+          t.continuations = (t.continuations ?? 0) + 1;
+          this.resetGoogleSegment(t);
+          t.child = child;
+          t.pid = child.pid;
+          t.supervisor = process.pid;
+          t.lastOutput = Date.now();
+          child.unref();
+          child.on('error', (err) => { t.error = err.message; this.save(t); });
+          child.on('close', (nextCode) => { void this.endRun(t, nextCode); });
+          t.tail = { fd: fs.openSync(path.join(t.dir, 'log.jsonl'), 'r'), offset, buf: '' };
+          this.armWatchers(t, t.started + t.minutes * 60_000 - Date.now());
+          this.watch(t);
+          this.save(t);
+          log(`agent task ${t.id}: continuing after a refused action (${t.continuations}/3)`);
+          this.render();
+          return;
+        } catch (err) {
+          t.error ??= `continuing Google AI failed: ${(err as Error).message}`;
+        } finally {
+          fs.closeSync(logFd);
+        }
+      }
+      await this.finish(t, code);
+    } finally {
+      t.ending = false;
+    }
+  }
+
+  private removeGoogleFiles(t: Task): void {
+    if (t.runner !== 'google') return;
+    fs.rmSync(path.join(t.dir, 'agy-settings.json'), { force: true });
+    if (t.google?.promptDir) fs.rmSync(t.google.promptDir, { recursive: true, force: true });
+  }
+
+  /** A swarm's monitor can outlive its final result by minutes. This is normal completion. */
+  private stopGoogleAfterResult(t: Task): void {
+    if (this.replaying > 0 || t.runner !== 'google' || !t.team || !t.googleResult || t.googleResultStop || !t.pid) return;
+    // This segment has ended; the monitor's idle time mustn't turn a completed run into a limit error.
+    if (t.wall) clearTimeout(t.wall);
+    t.wall = undefined;
+    if (t.idle) clearInterval(t.idle);
+    t.idle = undefined;
+    const pid = t.pid;
+    t.googleResultStop = setTimeout(() => {
+      t.googleResultStop = undefined;
+      if (t.status === 'running' && t.pid === pid && t.googleResult && sessionPids(pid).length > 0) killSession(pid, 'SIGTERM');
+    }, 5000);
+  }
+
   private onGoogleEvent(t: Task, line: string): void {
     const ev = parseAgyLine(line);
     if (!ev) return;
+    if (ev.event === 'cppo_continuation') {
+      if (this.replaying > 0) t.continuations = (t.continuations ?? 0) + 1;
+      this.resetGoogleSegment(t);
+      return;
+    }
     const step = ev.step_update;
     t.conversationId = ev.conversation_id ?? ev.result?.conversation_id ?? step?.conversation_id ?? t.conversationId;
     if (ev.event === 'init') {
@@ -1368,6 +1575,19 @@ export class AgentTasks implements vscode.Disposable {
       t.conversationId = (ev.init as { conversation_id?: string } | undefined)?.conversation_id ?? t.conversationId;
     }
     if (ev.event === 'step_update' && step) {
+      const members = [...(step.subagent_info?.subagents ?? [])];
+      if (step.step_type === 'tool' && (step.tool_name ?? step.tool_info?.name) === 'swarm' && step.tool_info?.output) {
+        try {
+          const output = JSON.parse(step.tool_info.output);
+          if (output?.status === 'added' && typeof output.conversation_id === 'string') members.push(output);
+        } catch { /* swarm output is not always JSON */ }
+      }
+      for (const member of members) {
+        const id = member.conversation_id;
+        if (typeof id !== 'string' || !id || id === t.conversationId) continue;
+        t.memberConversationIds ??= [];
+        if (!t.memberConversationIds.includes(id)) t.memberConversationIds.push(id);
+      }
       if (step.step_type === 'agent_response') {
         t.googleText ??= new Map();
         const index = step.step_index ?? 0;
@@ -1385,8 +1605,13 @@ export class AgentTasks implements vscode.Disposable {
         if (/write|edit|replace|create/i.test(name)) {
           for (const [key, value] of Object.entries(params)) {
             if (typeof value !== 'string' || !/path|file/i.test(key)) continue;
-            const rel = path.relative(t.worktree, path.resolve(t.worktree, value));
+            const file = realWritePath(path.resolve(t.worktree, value));
+            const rel = path.relative(fs.realpathSync(t.worktree), file);
             if (rel && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)) t.written.add(rel.split(path.sep).join('/'));
+            else if (rel) {
+              t.outsideWrites ??= [];
+              if (!t.outsideWrites.includes(file)) t.outsideWrites.push(file);
+            }
           }
         }
         if (t.turns > t.maxTurns && !t.error) {
@@ -1404,7 +1629,9 @@ export class AgentTasks implements vscode.Disposable {
       t.inTok = result.usage?.input_tokens;
       t.outTok = result.usage ? (result.usage.output_tokens ?? 0) + (result.usage.thinking_tokens ?? 0) : undefined;
       t.denied = deniedOf(ev);
+      t.refusedActions = [...(t.refusedActions ?? []), ...t.denied];
       if (result.status !== 'SUCCESS' && !t.error) t.error = `Google AI run failed: ${result.status ?? 'unknown status'}`;
+      this.stopGoogleAfterResult(t);
     }
   }
 
@@ -1417,7 +1644,9 @@ export class AgentTasks implements vscode.Disposable {
       return;
     }
     const it = ev.item;
-    if (ev.type === 'item.started' && it) {
+    if (ev.type === 'thread.started' && ev.thread_id) {
+      t.codexThreadId = ev.thread_id;
+    } else if (ev.type === 'item.started' && it) {
       if (it.type === 'command_execution' && it.command) t.lastAction = `$ ${it.command.slice(0, 80)}`;
       else if (it.type === 'mcp_tool_call') t.lastAction = `${it.server ?? 'mcp'}.${it.tool ?? '?'}`;
       this.render();
@@ -1454,7 +1683,7 @@ export class AgentTasks implements vscode.Disposable {
   }
 
   private onEvent(t: Task, line: string): void {
-    let ev: { type?: string; subtype?: string; permissionMode?: string; claude_code_version?: string; message?: { content?: Array<{ type?: string; text?: string; name?: string; input?: Record<string, unknown> }> }; result?: string; is_error?: boolean; num_turns?: number; total_cost_usd?: number; usage?: { input_tokens?: number; output_tokens?: number } };
+    let ev: { type?: string; subtype?: string; permissionMode?: string; claude_code_version?: string; message?: { content?: Array<{ type?: string; text?: string; name?: string; input?: Record<string, unknown> }> }; result?: string; is_error?: boolean; num_turns?: number; total_cost_usd?: number; usage?: { input_tokens?: number; output_tokens?: number }; modelUsage?: Record<string, { inputTokens?: number; outputTokens?: number }> };
     try {
       ev = JSON.parse(line);
     } catch {
@@ -1491,8 +1720,11 @@ export class AgentTasks implements vscode.Disposable {
       t.sawResult = true;
       t.report = ev.result;
       t.costUsd = ev.total_cost_usd;
-      t.inTok = ev.usage?.input_tokens;
-      t.outTok = ev.usage?.output_tokens;
+      // `usage` covers only the lead agent of the run; `modelUsage` adds up every
+      // API call in the session, its subagents' included.
+      const models = ev.modelUsage && Object.values(ev.modelUsage);
+      t.inTok = models?.length ? models.reduce((n, m) => n + (m.inputTokens ?? 0), 0) : ev.usage?.input_tokens;
+      t.outTok = models?.length ? models.reduce((n, m) => n + (m.outputTokens ?? 0), 0) : ev.usage?.output_tokens;
       if (ev.subtype === 'error_max_turns' && !t.error) t.error = `stopped at its ${t.maxTurns}-turn limit`;
       if (ev.is_error && !t.error) t.error = 'the run ended with an error';
     }
@@ -1500,7 +1732,27 @@ export class AgentTasks implements vscode.Disposable {
 
   private async finish(t: Task, code: number | null): Promise<void> {
     this.stopWatchers(t);
+    if (t.runner === 'google') {
+      const members = [...new Set(t.memberConversationIds ?? [])].filter((id) => id !== t.conversationId);
+      t.memberConversationIds = members;
+      t.teamMembers = members.length;
+      for (const usage of await Promise.all(members.map((id) => collectAgyUsage(t.google?.ctx.home, id)))) {
+        if (!usage) continue;
+        t.inTok = (t.inTok ?? 0) + (usage.input_tokens ?? 0);
+        t.outTok = (t.outTok ?? 0) + (usage.output_tokens ?? 0) + (usage.thinking_tokens ?? 0);
+      }
+    } else if (t.runner === 'codex' && t.team && t.codexHome && t.codexThreadId) {
+      await collectCodexTeamUsage(t.codexHome, t.codexThreadId, t.started, (usage) => {
+        t.codexTeamUsage ??= usage;
+        this.save(t);
+      });
+      const usage = t.codexTeamUsage!;
+      t.inTok = (t.inTok ?? 0) + usage.inTok;
+      t.outTok = (t.outTok ?? 0) + usage.outTok;
+      t.teamMembers = usage.members;
+    }
     fs.rmSync(path.join(t.dir, 'prompt.txt'), { force: true }); // the run's prompt (Codex stdin), no longer needed
+    this.removeGoogleFiles(t);
     // The dependency links go first: they're the user's folders, never the task's changes.
     for (const name of t.links ?? []) {
       try {
@@ -1512,13 +1764,14 @@ export class AgentTasks implements vscode.Disposable {
     }
     try {
       if (t.runner === 'google') {
-        if (t.google?.mcp) removeAgyMcpConfig(t.worktree);
+        if (t.google?.mcp) removeAgyMcpConfig(t.worktree, t.google.mcpOriginal);
         // `code === null` means this host never saw the process end (a re-adopted
         // run): success is then decided by the log's own terminal event below.
         if (code === 0 && !t.googleResult && !t.error) t.error = 'Google AI ended without a result';
         if (t.role === '2d-art' && t.google && t.conversationId) {
           const copied: string[] = [];
-          for (const file of collectAgyImages(t.google.ctx.home, t.conversationId, t.started - 5000)) {
+          const conversations = [t.conversationId, ...(t.memberConversationIds ?? [])];
+          for (const file of conversations.flatMap((id) => collectAgyImages(t.google!.ctx.home, id, t.started - 5000))) {
             const rel = `assets/generated/${path.basename(file)}`;
             const dest = path.join(t.worktree, rel);
             fs.mkdirSync(path.dirname(dest), { recursive: true });
@@ -1545,7 +1798,8 @@ export class AgentTasks implements vscode.Disposable {
         // new source file it made that way is the work (a task lost its whole new module this way). Its
         // build output and caches are gitignored or match CACHE_LIKE; everything else new is kept.
         // Google's edit-only runner also keeps new files: its tools may use unrecognized path parameters.
-        const shellMade = (t.runner === 'codex' || t.runner === 'google') && !CACHE_LIKE.test(file);
+        // Team members' edits needn't appear in the lead's stream (including Claude's Agent tool).
+        const shellMade = (t.runner === 'codex' || t.runner === 'google' || t.team) && !CACHE_LIKE.test(file);
         if (code === 'A' && !t.written.has(file) && !art && !shellMade) t.sideEffects.push(file);
         else included.push(file);
       }
@@ -1573,7 +1827,10 @@ export class AgentTasks implements vscode.Disposable {
     if (t.denied?.length) {
       if (t.files?.length === 0 && !t.report?.trim() && !t.error) t.error = "Google AI tried an action it isn't allowed to and changed nothing";
       t.report = `${t.report ?? ''}\n\n**Incomplete work notice:** Google AI was refused ${t.denied.length} action(s) it tried (${t.denied.map(describeDenied).join(', ')}): the work may be incomplete.`;
+    } else if (t.continuations) {
+      t.report = `${t.report ?? ''}\n\nGoogle AI's run was stopped ${t.continuations} time(s) by a refused action (${(t.refusedActions ?? []).map(describeDenied).join(', ')}) and continued.`;
     }
+    if (t.outsideWrites?.length) t.report = `${t.report ?? ''}\n\n**Tried to write outside its worktree:** ${t.outsideWrites.join(', ')}`;
     try {
       await git(t.repo, ['worktree', 'remove', '--force', t.worktree]);
     } catch (err) {
@@ -1585,8 +1842,11 @@ export class AgentTasks implements vscode.Disposable {
     // the runner's own terminal event, or at least a report, counts as success.
     if (code === null && !t.error && !t.report && !t.sawResult) t.error = 'the run ended without reporting';
     if (t.status === 'running') {
-      const ok = !t.error && (code === 0 || Boolean(t.report) || (code === null && t.sawResult));
+      const ok = !t.error && (code === 0 || Boolean(t.report) || ((code === null || (t.runner === 'google' && t.team)) && t.sawResult));
       t.status = t.cancelling ? 'cancelled' : ok ? 'done' : 'failed';
+    }
+    if (t.team) {
+      t.report = `${t.report ?? ''}\n\nTeam mode: ${t.teamMembers !== undefined ? `${t.teamMembers} agents besides the lead (their tokens are included).` : 'subagents/workflows (their tokens are included).'}`;
     }
     t.ended = Date.now();
     t.child = undefined;
@@ -1798,6 +2058,7 @@ export class AgentTasks implements vscode.Disposable {
   }
 
   dispose(): void {
+    this.configWatch.dispose();
     // The window is going away — its running tasks are NOT stopped. Each run is
     // detached with a hard wall of its own and its state is on disk: the next
     // host of this window re-adopts it (or collects its finished result), and

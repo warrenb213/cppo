@@ -15,8 +15,12 @@ const buildOptions = {
   minify: isProduction,
 };
 
-if (isWatch) {
-  esbuild.context(buildOptions).then(ctx => ctx.watch());
-} else {
-  esbuild.build(buildOptions).catch(() => process.exit(1));
-}
+const builds = [buildOptions, {
+  ...buildOptions,
+  entryPoints: ['src/agyFiles.ts'],
+  outfile: 'dist/agyFiles.js',
+}];
+
+Promise.all(builds.map(options => isWatch
+  ? esbuild.context(options).then(ctx => ctx.watch())
+  : esbuild.build(options))).catch(() => process.exit(1));

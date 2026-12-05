@@ -12,7 +12,7 @@ flowchart TB
   MCP -- "delegate" --> Login["Login worker<br/>headless claude -p, no tools,<br/>on the account's own directory"]
   MCP -- "delegate" --> Codex["Codex worker<br/>headless codex exec, read-only,<br/>tools off, ChatGPT plan or API key"]
   MCP -- "start / wait / cancel / apply" --> Tasks
-  Tasks -- "spawns" --> Run["Headless run in a git worktree:<br/>Claude Code in auto mode,<br/>or Codex in its sandbox"]
+  Tasks -- "spawns" --> Run["Headless run in a git worktree:<br/>Claude Code in auto mode,<br/>Codex in its sandbox,<br/>or agy edit-only"]
   Run -- "worker token: delegate,<br/>list_workers, provider_usage" --> MCP
   Keys -. "read per call" .-> MCP
   Keys -. "process env only" .-> Run

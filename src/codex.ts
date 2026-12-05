@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { createInterface } from 'readline';
 import { execFile, spawn } from 'child_process';
 import { log } from './log';
 import { LIMIT_SNIPPET } from './proc';
@@ -67,8 +68,75 @@ export const CODEX_FALLBACK_MODELS: CodexModel[] = [
  */
 const ANSWER_ONLY_DISABLED = ['shell_tool', 'unified_exec', 'apps', 'plugins', 'browser_use', 'browser_use_external', 'in_app_browser', 'computer_use', 'multi_agent'];
 
-/** Agent tasks: Codex's own tools, minus what reaches beyond the worktree (desktop, browser, plugins). */
-export const AGENT_DISABLED = ['apps', 'plugins', 'browser_use', 'browser_use_external', 'in_app_browser', 'computer_use'];
+/**
+ * Agent tasks: Codex's own tools, minus what reaches beyond the worktree (desktop, browser, plugins) and
+ * sub-agents for non-team runs: --ephemeral prevents them from starting. Team tasks filter
+ * multi_agent out of this list and collect/delete their saved sessions when they finish.
+ */
+export const AGENT_DISABLED = ['apps', 'plugins', 'browser_use', 'browser_use_external', 'in_app_browser', 'computer_use', 'multi_agent'];
+
+export interface CodexTeamUsage { inTok: number; outTok: number; members: number }
+
+/** Include sub-agent usage, then restore ephemeral behavior by deleting only this task's rollouts. */
+export async function collectCodexTeamUsage(home: string, threadId: string, started: number, beforeCleanup?: (usage: CodexTeamUsage) => void): Promise<CodexTeamUsage> {
+  const total = { inTok: 0, outTok: 0, members: 0 };
+  const cleanup: string[] = [];
+  if (!threadId) return total;
+  // Codex partitions sessions by LOCAL date, including across midnight and DST changes.
+  const day = new Date(started);
+  day.setHours(0, 0, 0, 0);
+  day.setDate(day.getDate() - 1);
+  const end = new Date();
+  end.setHours(0, 0, 0, 0);
+  end.setDate(end.getDate() + 1);
+  for (; day <= end; day.setDate(day.getDate() + 1)) {
+    const dir = path.join(home, 'sessions', String(day.getFullYear()), String(day.getMonth() + 1).padStart(2, '0'), String(day.getDate()).padStart(2, '0'));
+    let entries: fs.Dirent[];
+    try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); }
+    catch { continue; }
+    for (const entry of entries) {
+      if (!entry.isFile() || !/^rollout-.*\.jsonl$/.test(entry.name)) continue;
+      const file = path.join(dir, entry.name);
+      const input = fs.createReadStream(file, { encoding: 'utf8' });
+      const lines = createInterface({ input, crlfDelay: Infinity });
+      let first = true;
+      let id: string | undefined;
+      let usage: CodexEvent['usage'];
+      try {
+        for await (const line of lines) {
+          if (first) {
+            first = false;
+            const meta = JSON.parse(line);
+            if (meta?.type !== 'session_meta' || meta.payload?.session_id !== threadId || typeof meta.payload.id !== 'string') break;
+            id = meta.payload.id;
+          } else {
+            try {
+              const ev = JSON.parse(line);
+              if (ev?.payload?.type === 'token_count' && ev.payload.info?.total_token_usage) usage = ev.payload.info.total_token_usage;
+            } catch { /* tolerate partial or malformed event lines */ }
+          }
+        }
+        if (!id) continue; // never delete a file without a matching first line
+        if (id !== threadId) {
+          total.members++;
+          total.inTok += usage?.input_tokens ?? 0;
+          total.outTok += (usage?.output_tokens ?? 0) + (usage?.reasoning_output_tokens ?? 0);
+        }
+        cleanup.push(file);
+      } catch { /* unreadable files or invalid metadata: skip */ }
+      finally {
+        lines.close();
+        input.destroy();
+      }
+    }
+  }
+  // Persist the totals before any deletion, so a restart during finish can't lose member usage.
+  beforeCleanup?.(total);
+  for (const file of cleanup) {
+    try { await fs.promises.unlink(file); } catch { /* best effort cleanup */ }
+  }
+  return total;
+}
 
 /**
  * Shell arguments that run Codex with `args` through a login shell (the agent's

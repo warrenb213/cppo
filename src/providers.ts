@@ -6,7 +6,7 @@ import { AGY_INSTALL_COMMAND, AgyContext, AgyModel, agyBinary, agyHome, agyImage
 import { WindowBinding } from './binding';
 import { LOGIN_PROVIDER } from './delegate';
 import type { Worker, WorkerSource } from './delegate';
-import type { AgentRunSpec } from './agentTasks';
+import { maxRunningTasks, type AgentRunSpec } from './agentTasks';
 import type { RolePolicy } from './roles';
 import { asEffort, Effort, THINKING_BUDGET, workerEfforts } from './roles';
 import { HostState } from './hostState';
@@ -2656,7 +2656,7 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
               `• Auto mode checks each consequential action with a safety classifier on that same model ` +
               `(about 35K tokens per check).\n`) +
           `• Nothing reaches your working tree unless the lead applies the diff. The repo content it reads goes to ` +
-          `${codex ? 'OpenAI' : target.name}. Limits: 2 at a time, 2 hours each by default.`,
+          `${codex ? 'OpenAI' : target.name}. Limits: ${maxRunningTasks()} at a time (setting cppo.agentTasks.maxRunning), 2 hours each by default.`,
         { modal: true },
         'Allow agent tasks'
       );

@@ -2,7 +2,7 @@
   "name": "cppo",
   "displayName": "CPPO — Claude Parallel Profile Orchestration",
   "description": "Make Claude Code the lead of a multi-model team. The Claude in your chat hands focused questions and real, sandboxed coding work to the other models you use — GLM on Z.ai, GPT through OpenAI Codex, Gemini through Google AI, Claude on your own plan — routes each kind of work by rules you set once, and reviews every change before it reaches your code. Underneath: a different Claude account in each VS Code window, with one shared conversation history.",
-  "version": "1.22.0",
+  "version": "1.23.0",
   "publisher": "BeboutItSolutions",
   "icon": "images/icon.png",
   "repository": {
@@ -61,6 +61,29 @@
     }
   },
   "contributes": {
+    "configuration": {
+      "title": "CPPO",
+      "properties": {
+        "cppo.agentTasks.maxRunning": {
+          "type": "integer",
+          "default": 3,
+          "minimum": 1,
+          "maximum": 8,
+          "markdownDescription": "How many agent tasks run at once in a window; more are queued and start as one finishes. Each running task has its own worktree and processes (a build or test run uses CPU and memory), and tasks on the same plan share its usage windows."
+        },
+        "cppo.agentTasks.teamMode": {
+          "type": "string",
+          "enum": ["ask", "allow", "off"],
+          "default": "ask",
+          "enumDescriptions": [
+            "Ask before each team task starts.",
+            "Allow team tasks without asking.",
+            "Disable team tasks."
+          ],
+          "markdownDescription": "Team tasks let one agent task run several agents at once on the same plan (Google AI swarm, Codex sub-agents, Claude Code subagents and workflows). They can be faster for work that splits into independent parts, but use the plan's quota several times faster and all edit the same worktree."
+        }
+      }
+    },
     "commands": [
       {
         "command": "cppo.switchAccount",

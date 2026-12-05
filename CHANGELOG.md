@@ -1,5 +1,40 @@
 # Changelog
 
+## 1.23.0 — 2026-12-05
+
+### Added
+
+- **Team mode for agent tasks (opt-in).** `start_task(team: true)` lets a worker split a task among several agents of its own, working in parallel in the same worktree:
+  - **Google AI:** an agy swarm. Tested headless: Hydrogen coordinated three Carbon workers plus a monitor, under the run's confinement rules. Members get no MCP tools, so the coordinator is told to brief them with exact paths. CPPO ends the run 5 s after the final report, instead of letting the idle monitor keep it open for minutes.
+  - **Codex:** sub-agents. They can't start in an `--ephemeral` run, so team runs keep their sessions. CPPO adds up the sub-agents' tokens from those sessions and deletes only that task's session files.
+  - **Claude Code** (Anthropic login, API key, Z.ai, Poe, gateways): subagents, plus the Workflow tool. Workflow is now off (`CLAUDE_CODE_DISABLE_WORKFLOWS`) for tasks that aren't in team mode.
+  - **Usage covers every member.** agy's and Codex's own figures count only the lead, about a third of the real total in tests (agy: 54k of 147k input tokens). CPPO adds the members' tokens from agy's transcripts and Codex's sessions, for subagents in ordinary Google runs too.
+  - **Setting `cppo.agentTasks.teamMode`:** `ask` (default: a confirmation per task, with *Always allow*), `allow`, or `off`.
+
+### Fixed
+
+- **Google AI agent tasks finish their work.** A review on Gemini 4 Neon ended 16 seconds in with "Waiting for the file-search subagents…" and nothing done, and two shader tasks on Carbon lost every edit they made. Their logs show why:
+  - **A run stopped at the first action that needed a confirmation.** Headless, `agy` refuses a confirmation and cancels the whole run, while the steps in flight still look done in its stream. Reading `.git` triggered it, and so, under agy 1.5.23, did ordinary edits in the worktree. CPPO now allows reads and writes in the worktree explicitly, and refuses everything else with explicit rules, which return an error the model works around. If a run is still cut short, CPPO continues the same conversation (up to 3 times, while time is left) and says what was refused.
+  - **Workers couldn't search.** `agy`'s search tools go through the shell, which CPPO refuses, so a worker could only open files whose path it guessed, and it handed the search to subagents that failed the same way. CPPO now gives each run read-only tools, confined to the worktree: `search_files`, `find_files`, `list_dir`, `git_log`, `git_show` and `git_diff`. They run without a shell. The model is told to use them, and to do the work itself rather than in subagents.
+
+- **Codex agent tasks no longer try sub-agents that can't start.** CPPO runs Codex tasks `--ephemeral`, so nothing is saved to disk. Codex can't start a sub-agent without a saved session, so a spawn failed mid-task with "collab spawn failed … no rollout found for thread". Sub-agents (`multi_agent`) are now off for Codex tasks, as they already were for consultations.
+
+- **Claude Code agent tasks count their subagents' tokens.** The usage book took the final `usage` figure, which covers only the run's lead agent. A GLM-5.4 test task that fanned out to three subagents recorded 16k input tokens out of 64k. CPPO now adds up the run's per-model totals (`modelUsage`).
+
+### Changed
+
+- **3 agent tasks run at once per window, and that's a setting.** The limit of 2 dates from the first agent tasks (1.11.0), before tasks queued. It is now `cppo.agentTasks.maxRunning`, default 3, range 1–8. Further tasks queue as before, and raising the setting starts queued tasks right away. It's per window: each running task has its own worktree and processes, builds and tests compete for CPU and memory, and tasks on one plan share its usage windows.
+- **README.** A Settings table for the two new settings (it used to say there were none). The agent-task diagrams now show Google runs and team mode, and the Codex section says when sessions are kept.
+
+### Security
+
+- **Google AI runs are kept to their worktree.** In a test with the settings CPPO used, a model wrote a file outside its workspace and read `/etc/hostname` without any check. Headless `agy` doesn't enforce its workspace on its own. Agent tasks and consultations now run with confinement rules:
+  - reads and writes are allowed only in the worktree (and, read-only, the dependency folders it links to);
+  - every other existing path is refused, as are the worktree's `.git` and `.agents` and sensitive names in your home (`.ssh`, `.bashrc`, …);
+  - verified live: outside reads and writes are refused and the run carries on.
+  
+  `agy`'s rules can't name a file that doesn't exist yet in a folder above the worktree, so a write that still got through is listed in the report as *Tried to write outside its worktree*.
+
 ## 1.22.0 — 2026-12-03
 
 ### Added

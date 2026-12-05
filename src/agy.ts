@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { createInterface } from 'readline';
 import { execFile, spawn } from 'child_process';
 import type { UsageEntry, UsageWindow } from './usage';
 
@@ -278,9 +279,10 @@ export interface AgyEvent extends AgyResult {
     conversation_id?: string;
     step_index?: number;
     state?: 'ACTIVE' | 'DONE';
-    step_type?: 'user_input' | 'agent_response' | 'tool';
+    step_type?: 'user_input' | 'agent_response' | 'tool' | 'subagent';
     tool_name?: string;
     tool_info?: { name?: string; parameters?: Record<string, unknown>; output?: string };
+    subagent_info?: { subagents?: Array<{ conversation_id?: string }> };
     text_delta?: string;
     duration_seconds?: number;
     usage?: AgyUsage;
@@ -351,17 +353,18 @@ export async function agyUsage(ctx: AgyContext): Promise<UsageEntry | undefined>
 /** Prompt argv and any temporary material the caller must remove after the run. */
 export interface AgyRunFiles {
   args: string[];
+  spillDir?: string;
   cleanup(): void;
 }
 
 /** Keep -p attached to its value; spill large prompts outside the workspace to avoid E2BIG. */
-export function agyPromptArgs(prompt: string): AgyRunFiles {
-  if (Buffer.byteLength(prompt, 'utf8') <= 100_000) return { args: [`-p=${prompt}`], cleanup() {} };
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cpa-agy-prompt-'));
+export function agyPromptArgs(prompt: string, targetDir = os.tmpdir(), prefix = ''): AgyRunFiles {
+  if (Buffer.byteLength(prefix + prompt, 'utf8') <= 100_000) return { args: [`-p=${prefix}${prompt}`], cleanup() {} };
+  const dir = fs.mkdtempSync(path.join(targetDir, 'cpa-agy-prompt-'));
   try {
     const file = path.join(dir, 'prompt.md');
     fs.writeFileSync(file, prompt, { mode: 0o600 });
-    return { args: [`-p=Read ${file} first and do exactly what it says. It contains the complete instructions and task for this run.`, '--add-dir', dir], cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
+    return { args: [`-p=${prefix}Read ${file} first and do exactly what it says. It contains the complete instructions and task for this run.`, '--add-dir', dir], spillDir: dir, cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
   } catch (err) {
     fs.rmSync(dir, { recursive: true, force: true });
     throw err;
@@ -369,18 +372,79 @@ export function agyPromptArgs(prompt: string): AgyRunFiles {
 }
 
 /**
- * Per-run permission settings, never persisted. No run may use the shell: agy
- * lets a model retry a refused command outside its sandbox (`BypassSandbox`)
- * and an allowed command then runs unsandboxed without a prompt, with no
- * setting to turn that off — so `command(*)` is denied for consultations AND
- * agent tasks, which edit files in their worktree and nothing else. Headless
- * ask rules are automatic denials; an MCP server needs an explicit allow.
+ * Minimal permissions for the image-support probe only. Tasks and
+ * consultations need agyConfinedSettings: a headless ask cancels the whole
+ * turn, whereas an explicit deny lets the model carry on. Shell commands are
+ * always denied because agy's bypass retries can run them unsandboxed.
  */
 export function agyPermissions(opts?: { mcpServer?: string }): string {
   return JSON.stringify({ permissions: {
     allow: opts?.mcpServer ? [`mcp(${opts.mcpServer}/*)`] : [],
     deny: ['command(*)', 'read_url(*)', 'execute_url(*)'],
   } });
+}
+
+/** Canonicalize existing paths, retaining a usable absolute rule for future files. */
+function realPath(file: string): string {
+  try { return fs.realpathSync(file); } catch { return path.resolve(file); }
+}
+
+function within(parent: string, file: string): boolean {
+  const rel = path.relative(parent, file);
+  return !rel || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+/**
+ * In print mode an ask cancels the entire conversation turn. Explicit denies
+ * instead return tool errors, so enumerate the siblings of every allowed path
+ * up to the filesystem root. Rules are component prefixes, not globs, and deny
+ * wins over allow: never deny an ancestor of an allowed path.
+ */
+export function agyConfinedSettings(opts: { read: string[]; write: string[]; mcpServers?: string[]; workspace?: string }): object {
+  const write = [...new Set(opts.write.map(realPath))];
+  const read = [...new Set([...opts.read.map(realPath), ...write])];
+  const deny = new Set(['command(*)', 'read_url(*)', 'execute_url(*)']);
+  const home = realPath(os.homedir());
+  const privateNames = '.ssh .gnupg .aws .kube .docker .config .local .netrc .git-credentials .gitconfig .npmrc .pypirc .cargo .bashrc .bash_profile .bash_login .bash_logout .profile .zshrc .zprofile .zshenv .zlogin .inputrc .pam_environment .xprofile .xsessionrc bin .claude .codex .gemini .vscode-server .vscode .cursor-server'.split(' ');
+  for (const [kind, keep] of [['read_file', read], ['write_file', write]] as const) {
+    const related = (file: string) => keep.some((k) => within(k, file) || within(file, k));
+    const visited = new Set<string>();
+    if (!keep.length) deny.add(`${kind}(${path.parse(home).root})`);
+    for (const k of keep) {
+      let ancestor = path.dirname(k);
+      while (!visited.has(ancestor)) {
+        visited.add(ancestor);
+        try {
+          for (const name of fs.readdirSync(ancestor)) {
+            const file = realPath(path.join(ancestor, name));
+            if (!related(file)) deny.add(`${kind}(${file})`);
+          }
+        } catch { /* unreadable ancestors still have their other siblings denied */ }
+        const parent = path.dirname(ancestor);
+        if (parent === ancestor) break;
+        ancestor = parent;
+      }
+    }
+    for (const name of privateNames) {
+      const file = realPath(path.join(home, name));
+      if (!keep.some((k) => within(file, k))) deny.add(`${kind}(${file})`);
+    }
+  }
+  if (opts.workspace) {
+    const ws = realPath(opts.workspace);
+    deny.add(`read_file(${realPath(path.join(ws, '.git'))})`);
+    deny.add(`write_file(${realPath(path.join(ws, '.git'))})`);
+    deny.add(`write_file(${realPath(path.join(ws, '.agents'))})`);
+  }
+  return { permissions: {
+    allow: [...read.map((k) => `read_file(${k})`), ...write.map((k) => `write_file(${k})`), ...(opts.mcpServers ?? []).map((s) => `mcp(${s}/*)`)],
+    deny: [...deny],
+  } };
+}
+
+export function writeAgySettings(file: string, settings: object): void {
+  fs.writeFileSync(file, JSON.stringify(settings), { mode: 0o600 });
+  fs.chmodSync(file, 0o600);
 }
 
 /**
@@ -404,11 +468,15 @@ export async function callAgyWorker(
   const slug = family ? agySlug(family, effort) : model;
   const prompt = `${system}\n\n<task>\n${task}\n</task>${context ? `\n\n<context>\n${context}\n</context>` : ''}`;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cpa-agy-'));
+  let settingsDir: string | undefined;
   let files: AgyRunFiles | undefined;
   const started = Date.now();
   try {
     files = agyPromptArgs(prompt);
-    const r = await run(ctx, [...files.args, '--model', slug, '--output-format', 'json', '--settings', agyPermissions(), '--print-timeout', `${timeoutMs / 1000}s`], timeoutMs, dir);
+    settingsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cpa-agy-settings-'));
+    const settingsFile = path.join(settingsDir, 'settings.json');
+    writeAgySettings(settingsFile, agyConfinedSettings({ read: [dir, ...(files.spillDir ? [files.spillDir] : [])], write: [dir] }));
+    const r = await run(ctx, [...files.args, '--model', slug, '--output-format', 'json', '--settings', settingsFile, '--print-timeout', `${timeoutMs / 1000}s`], timeoutMs, dir);
     const result = parseAgyLine(r.stdout);
     // A successful answer may itself discuss signing in; only diagnostics or
     // unstructured OAuth output indicate that the CLI entered its login flow.
@@ -426,6 +494,7 @@ export async function callAgyWorker(
     return { text, inputTokens: result.usage?.input_tokens, outputTokens: result.usage ? (result.usage.output_tokens ?? 0) + (result.usage.thinking_tokens ?? 0) : undefined, ms: Date.now() - started };
   } finally {
     files?.cleanup();
+    if (settingsDir) fs.rmSync(settingsDir, { recursive: true, force: true });
     fs.rmSync(dir, { recursive: true, force: true });
   }
 }
@@ -457,34 +526,112 @@ export function agyAgentArgs(opts: { slug: string; settings: string; promptArgs:
   return [...opts.promptArgs, '--model', opts.slug, '--output-format', 'stream-json', '--settings', opts.settings, '--print-timeout', `${opts.timeoutSec}s`];
 }
 
-/** Write a run's cppo MCP server config, exclusively; never overwrite an existing workspace config. */
-export function writeAgyMcpConfig(worktree: string, url: string, token: string): { path: string; created: boolean } {
+export interface AgyMcpConfig {
+  path: string;
+  created: boolean;
+  original?: string;
+  /** Only servers CPPO added; conflicting user entries are left alone and not granted access. */
+  servers: string[];
+}
+
+/** Merge our servers reversibly; keep the user's exact bytes outside the worktree. */
+export function writeAgyMcpConfig(worktree: string, taskDir: string, filesScript: string, access?: { url: string; token: string }): AgyMcpConfig {
   const dir = path.join(worktree, '.agents');
   const file = path.join(dir, 'mcp_config.json');
+  const skipped: AgyMcpConfig = { path: file, created: false, servers: [] };
+  let config: Record<string, unknown> = {};
+  let original: string | undefined;
+  // Never follow workspace config links to the user's files.
+  try {
+    if (fs.lstatSync(dir).isSymbolicLink()) return skipped;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+  try {
+    if (!fs.lstatSync(file).isFile()) return skipped;
+    const bytes = fs.readFileSync(file);
+    try {
+      const parsed = JSON.parse(bytes.toString('utf8'));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return skipped;
+      if (parsed.mcpServers !== undefined && (!parsed.mcpServers || typeof parsed.mcpServers !== 'object' || Array.isArray(parsed.mcpServers))) return skipped;
+      config = parsed;
+    } catch { return skipped; }
+    original = path.join(taskDir, 'agents-mcp-config.orig');
+    fs.writeFileSync(original, bytes, { mode: 0o600 });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+  const servers = (config.mcpServers ?? {}) as Record<string, unknown>;
+  const added: string[] = [];
+  const add = (name: string, value: unknown) => {
+    if (Object.prototype.hasOwnProperty.call(servers, name)) return;
+    servers[name] = value;
+    added.push(name);
+  };
+  if (access) add('cppo', { serverUrl: access.url, headers: { Authorization: `Bearer ${access.token}` } });
+  add('cppo-files', { command: process.execPath, args: [filesScript, fs.realpathSync(worktree)], env: { ELECTRON_RUN_AS_NODE: '1' } });
   fs.mkdirSync(dir, { recursive: true });
   try {
-    fs.writeFileSync(file, JSON.stringify({ mcpServers: { cppo: { serverUrl: url, headers: { Authorization: `Bearer ${token}` } } } }), { mode: 0o600, flag: 'wx' });
-    return { path: file, created: true };
+    fs.writeFileSync(file, JSON.stringify({ ...config, mcpServers: servers }), { mode: 0o600 });
+    fs.chmodSync(file, 0o600);
+    return { path: file, created: !original, original, servers: added };
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'EEXIST') return { path: file, created: false };
+    if (original) fs.copyFileSync(original, file);
     throw err;
   }
 }
 
-/** Remove only a config this runner created (call only when created was true), and its directory if empty. */
-export function removeAgyMcpConfig(worktree: string): void {
+/** Restore the exact original bytes, or remove a config we created and its empty directory. */
+export function removeAgyMcpConfig(worktree: string, original?: string): void {
   const dir = path.join(worktree, '.agents');
+  if (original) {
+    fs.copyFileSync(original, path.join(dir, 'mcp_config.json'));
+    fs.rmSync(original, { force: true });
+    return;
+  }
   fs.rmSync(path.join(dir, 'mcp_config.json'), { force: true });
   try { fs.rmdirSync(dir); } catch (err) {
     if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes((err as NodeJS.ErrnoException).code ?? '')) throw err;
   }
 }
 
+/** Shared and private contexts resolve their conversation files the same way. */
+function agyBrainDir(home: string | undefined, conversationId: string): string | undefined {
+  // Conversation IDs are path components, never paths supplied by model output.
+  if (!conversationId || conversationId === '.' || conversationId === '..' || /[/\\]/.test(conversationId)) return undefined;
+  return path.resolve(home ?? os.homedir(), '.gemini', 'antigravity-cli', 'brain', conversationId);
+}
+
+/** Member usage is absent from the coordinator's result; sum each member's API responses. */
+export async function collectAgyUsage(home: string | undefined, conversationId: string): Promise<AgyUsage | undefined> {
+  const dir = agyBrainDir(home, conversationId);
+  if (!dir) return undefined;
+  const input = fs.createReadStream(path.join(dir, '.system_generated', 'logs', 'transcript_full.jsonl'), { encoding: 'utf8' });
+  const lines = createInterface({ input, crlfDelay: Infinity });
+  const usage = { input_tokens: 0, output_tokens: 0, thinking_tokens: 0 };
+  try {
+    for await (const line of lines) {
+      try {
+        const ev = JSON.parse(line);
+        if (ev?.type !== 'PLANNER_RESPONSE') continue;
+        for (const key of ['input_tokens', 'output_tokens', 'thinking_tokens'] as const) {
+          if (typeof ev[key] === 'number' && ev[key] >= 0) usage[key] += ev[key];
+        }
+      } catch { /* tolerate partial or malformed lines */ }
+    }
+    return usage;
+  } catch {
+    return undefined; // missing or unreadable transcripts do not fail the task
+  } finally {
+    lines.close();
+    input.destroy();
+  }
+}
+
 /** Images generated in agy's brain directory, modified since the run started, newest first. */
 export function collectAgyImages(home: string | undefined, conversationId: string, since: number): string[] {
-  // Conversation IDs are path components, never paths supplied by model output.
-  if (!conversationId || conversationId === '.' || conversationId === '..' || /[/\\]/.test(conversationId)) return [];
-  const dir = path.resolve(home ?? os.homedir(), '.gemini', 'antigravity-cli', 'brain', conversationId);
+  const dir = agyBrainDir(home, conversationId);
+  if (!dir) return [];
   try {
     return fs.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isFile() && /\.(?:jpe?g|png|webp)$/i.test(e.name)).flatMap((e) => {
       try {

@@ -552,6 +552,10 @@ export class DelegateServer implements vscode.Disposable {
             worker: { type: 'string', description: `A specific agent-enabled worker instead of a role — see list_workers (at session start: ${ids.join(', ')}).` },
             task: { type: 'string', description: 'The job, stated completely, with how to verify it.' },
             context: { type: 'string', description: 'Anything it needs beyond the repo itself.' },
+            team: {
+              type: 'boolean',
+              description: 'Team mode: the worker splits the task among several agents of its own running in parallel (Google AI: a swarm; Codex: sub-agents; Claude Code: subagents/workflows). For work that splits into independent parts (several modules, a multi-area review). Uses the plan\'s quota several times faster; off unless the user allows it.',
+            },
             include: {
               type: 'array',
               items: { type: 'string' },
@@ -668,13 +672,14 @@ export class DelegateServer implements vscode.Disposable {
             context,
             after,
             include,
+            team: args.team === true,
             role: routed.role,
             effort,
             minutes: typeof args.minutes === 'number' ? args.minutes : undefined,
             maxTurns: typeof args.max_turns === 'number' ? args.max_turns : undefined,
           });
           return text(
-            `${r.queued ? 'Queued' : 'Started'} task ${r.id} on ${w.id}${after ? `, building on ${after}` : ''}` +
+            `${r.queued ? 'Queued' : 'Started'} task ${r.id} on ${w.id}${args.team === true ? ' in team mode' : ''}${after ? `, building on ${after}` : ''}` +
               `${r.queued ? (after ? ` — it starts when ${after} is done` : ' — it starts when a slot frees') : ''}. ` +
               `${routed.role ? ` Role ${routed.role}${effort ? `, effort ${effort}` : ''}${passed.length ? ` (${passed.join('; ')})` : ''}.` : effort ? `At effort ${effort}. ` : ''}` +
               ` Don't end your turn while it runs: call wait_task with task_id "${r.id}" now (it waits up to 4 minutes) and keep calling it until the task is done, then review the diff and apply or report it.${r.note ? `\n\nSnapshot: ${r.note}` : ''}`
