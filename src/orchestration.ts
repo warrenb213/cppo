@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import * as crypto from 'crypto';
 import type { DelegateServer, Worker } from './delegate';
 import type { ModelOffer, ProviderManager } from './providers';
-import { candidates, CATALOG, defaultPolicy, EFFORTS, effectivePolicy, RolePolicy, roleDef } from './roles';
+import { candidates, CATALOG, clampEffort, defaultPolicy, EFFORTS, effectivePolicy, RolePolicy, roleDef, ROLES_FORMAT, successor, workerEfforts } from './roles';
 import { log } from './log';
 
 /**
@@ -112,25 +112,50 @@ export class OrchestrationPanel {
     if (refreshUsage || !draft) await this.deps.workers.refreshUsage(refreshUsage);
     const unavailable = await this.deps.workers.unavailable(all);
     const saved = this.deps.providers.rolePolicy();
-    // Unsaved, the roles are what calls get now: the template over the ENABLED workers.
-    const policy = draft ?? (saved ? effectivePolicy(saved, all) : defaultPolicy(enabled));
-    const served: Record<string, { order: string[]; skipped: string[] }> = {};
+    const base = defaultPolicy(enabled);
+    const editor = effectivePolicy(saved, all);
+    // Uncustomised roles use the enabled template. Retain gone custom entries in
+    // the editor so they can be removed or replaced; calls still use effectivePolicy.
+    const policy = draft ?? {
+      ...editor,
+      roles: CATALOG.map((def) => {
+        const mine = saved?.roles.find((r) => r.id === def.id);
+        return mine ? { ...editor.roles.find((r) => r.id === def.id)!, chain: mine.chain } : base.roles.find((r) => r.id === def.id)!;
+      }),
+    };
+    // "Now served by" is what calls get: the saved roles over the ENABLED workers (a draft
+    // over every model, since saving enables what it uses).
+    const live = draft ?? (saved ? effectivePolicy(saved, enabled) : policy);
+    const pool = draft ? all : enabled;
+    const served: Record<string, { order: string[]; levels: string[]; skipped: string[]; fallback?: boolean }> = {};
     for (const def of CATALOG) {
-      const r = candidates(policy, def.id, all, (p) => book.get(p), (w) => unavailable.get(w.id));
+      const r = candidates(live, def.id, pool, (p) => book.get(p), (w) => unavailable.get(w.id));
       served[def.id] = {
         order: r?.order.map((c) => c.worker.id) ?? [],
+        levels: r?.order.map((c) => (c.worker.kind === 'codex' || c.worker.kind === 'google' ? clampEffort(c.effort, c.worker.efforts) : c.effort) ?? 'no level') ?? [],
         skipped: r?.skipped.map((s) => `${s.worker}: ${s.reason}`) ?? [],
+        ...(live.roles.find((x) => x.id === def.id)?.fallback && { fallback: true }),
       };
+    }
+    const offerIds = new Set(offers.map((o) => o.id));
+    const successors: Record<string, string> = {};
+    for (const role of policy.roles) for (const entry of role.chain) {
+      if (offerIds.has(entry.worker)) continue;
+      const next = successor(entry.worker, offers);
+      if (next) successors[entry.worker] = next;
     }
     const providers = [...new Set(offers.map((o) => o.providerName))].map((name) => ({ name, usage: book.get(name), plan: offers.some((o) => o.providerName === name && o.kind === 'google') ? 'Google AI plan' : undefined }));
     void this.panel.webview.postMessage({
       type: 'state',
       account: this.deps.account(),
       providers,
-      offers: offers.map((o) => ({ ...o, unavailable: unavailable.get(o.id) })),
+      offers: offers.map((o) => ({ ...o, levels: workerEfforts(o), unavailable: unavailable.get(o.id) })),
       catalog: CATALOG.map(({ id, category, label, kind, purpose, effort }) => ({ id, category, label, kind, purpose, effort })),
       efforts: EFFORTS,
       policy,
+      base,
+      customRoles: saved?.roles.map((r) => r.id) ?? [],
+      successors,
       // "Suggest": the template over every model the providers offer — saving enables what it uses.
       template: defaultPolicy(all),
       custom: Boolean(saved),
@@ -150,7 +175,7 @@ export class OrchestrationPanel {
 function asWorker(o: ModelOffer): Worker {
   return {
     id: o.id, providerId: o.providerId, providerName: o.providerName, model: o.model, baseUrl: '', auth: 'bearer', note: o.note,
-    agent: o.can.agent, plan: o.plan, images: o.can.image, noShell: o.noShell, usageScope: o.usageScope, effort: o.effort,
+    agent: o.can.agent, plan: o.plan, images: o.can.image, noShell: o.noShell, usageScope: o.usageScope, effort: o.effort, efforts: o.efforts,
     ...(o.kind && { kind: o.kind }), ...(o.preset && { preset: o.preset }),
   };
 }
@@ -160,6 +185,7 @@ function sanitize(p: RolePolicy): RolePolicy {
   const ids = new Set(CATALOG.map((r) => r.id));
   const pct = (v: unknown, d: number) => (typeof v === 'number' && v >= 1 && v <= 100 ? Math.round(v) : d);
   return {
+    v: ROLES_FORMAT,
     skip5hPct: pct(p?.skip5hPct, 95),
     skipWeeklyPct: pct(p?.skipWeeklyPct, 90),
     roles: (Array.isArray(p?.roles) ? p.roles : [])
@@ -170,7 +196,7 @@ function sanitize(p: RolePolicy): RolePolicy {
         chain: (Array.isArray(r.chain) ? r.chain : [])
           .filter((e) => e && typeof e.worker === 'string')
           .slice(0, 8)
-          .map((e) => ({ worker: e.worker, ...(EFFORTS.includes(e.effort as never) && { effort: e.effort }) })),
+          .map((e) => ({ worker: e.worker, ...((e.effort === 'worker' || EFFORTS.includes(e.effort as never)) && { effort: e.effort }) })),
       })),
   };
 }
@@ -201,6 +227,7 @@ function html(nonce: string, csp: string): string {
   select, input { background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border, var(--vscode-panel-border)); padding: 2px 4px; font: inherit; }
   button { background: var(--vscode-button-background); color: var(--vscode-button-foreground); border: none; padding: 4px 10px; cursor: pointer; font: inherit; border-radius: 2px; }
   button.secondary { background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); }
+  button.small { font-size: 0.85em; padding: 2px 6px; }
   button.icon { background: transparent; color: var(--vscode-foreground); padding: 2px 6px; }
   button:disabled { opacity: 0.4; cursor: default; }
   .served { margin-top: 6px; font-size: 0.92em; }
@@ -219,15 +246,16 @@ function html(nonce: string, csp: string): string {
 <script nonce="${nonce}">
 const vscode = acquireVsCodeApi();
 let S = null, P = null, dirty = false, timer = null;
+let custom = new Set();
 const $ = (tag, attrs = {}, ...kids) => { const e = document.createElement(tag); for (const [k, v] of Object.entries(attrs)) { if (k === 'class') e.className = v; else if (k.startsWith('on')) e.addEventListener(k.slice(2), v); else if (v !== undefined && v !== false) e.setAttribute(k, v === true ? '' : v); } for (const c of kids.flat()) if (c != null) e.append(c.nodeType ? c : document.createTextNode(String(c))); return e; };
 const clone = (x) => JSON.parse(JSON.stringify(x));
-function changed() { dirty = true; renderActions(); clearTimeout(timer); timer = setTimeout(() => vscode.postMessage({ type: 'preview', policy: P }), 250); renderRoles(); }
+function changed(roleId) { if (roleId) custom.add(roleId); dirty = true; renderActions(); clearTimeout(timer); timer = setTimeout(() => vscode.postMessage({ type: 'preview', policy: P }), 250); renderRoles(); }
 function until(ms) { const m = Math.max(0, Math.round((ms - Date.now()) / 60000)); return m < 90 ? m + ' min' : m < 2880 ? Math.round(m / 60) + ' h' : Math.round(m / 1440) + ' d'; }
 function renderActions() {
   const a = document.getElementById('actions'); a.replaceChildren(
-    $('button', { onclick: () => { vscode.postMessage({ type: 'save', policy: P }); dirty = false; }, disabled: !dirty }, dirty ? 'Save roles' : 'Saved'),
-    $('button', { class: 'secondary', title: 'Chains built from every model your providers offer, by what each can do — subscriptions first', onclick: () => { P = clone(S.template); changed(); } }, 'Suggest from all models'),
-    S && S.custom ? $('button', { class: 'secondary', onclick: () => { dirty = false; vscode.postMessage({ type: 'reset' }); } }, 'Forget my roles') : null,
+    $('button', { onclick: () => { clearTimeout(timer); vscode.postMessage({ type: 'save', policy: { ...P, roles: P.roles.filter((r) => custom.has(r.id)) } }); dirty = false; }, disabled: !dirty }, dirty ? 'Save roles' : 'Saved'),
+    $('button', { class: 'secondary', title: 'Chains built from every model your providers offer, by what each can do — subscriptions first', onclick: () => { P = clone(S.template); custom = new Set(P.roles.filter((r) => JSON.stringify(r.chain) !== JSON.stringify(S.base.roles.find((b) => b.id === r.id).chain)).map((r) => r.id)); changed(); } }, 'Suggest from all models'),
+    S && S.custom ? $('button', { class: 'secondary', onclick: () => { clearTimeout(timer); dirty = false; vscode.postMessage({ type: 'reset' }); } }, 'Forget my roles') : null,
     $('button', { class: 'secondary', onclick: () => vscode.postMessage({ type: 'refresh' }) }, 'Refresh usage'),
     $('span', { class: 'muted' }, S ? (S.custom ? 'Your roles' : 'Template — from the models enabled as workers, subscriptions first') + (dirty ? ' · unsaved changes (preview below is live; saving enables any model they need)' : '') : ''));
 }
@@ -236,8 +264,8 @@ function renderInventory() {
   const acct = $('div', { class: 'card' }, $('b', {}, S.account.email || 'No signed-in account'), $('div', { class: 'muted' }, 'This window leads on: ' + S.account.login));
   const caps = (o) => [['answer', 'answers'], ['agent', 'agent tasks'], ['image', 'images'], ['vision', 'sees images']].filter(([k]) => o.can[k]).map(([, t]) => $('span', { class: 'badge' }, t));
   const status = (o) => !o.enabled ? $('span', { class: 'muted' }, 'not enabled') : $('span', {}, o.agentEnabled ? 'worker + agent tasks' : 'worker');
-  // The worker's default thinking level: for entries with none of their own, and calls that name it.
-  const level = (o) => o.effort ? $('span', { class: 'badge', title: "Its default thinking level — change it under Edit or Remove a Provider → Workers" }, 'effort ' + o.effort) : null;
+  // The worker's own thinking level: direct calls and entries set to 'worker'.
+  const level = (o) => o.effort ? $('span', { class: 'badge', title: "Its own thinking level — used when the lead names it, and by role entries set to “worker's level”. Change it under Edit or Remove a Provider → Workers" }, 'effort ' + o.effort) : null;
   const provs = S.providers.map((p) => $('div', { class: 'card' },
     $('div', { class: 'row' }, $('b', {}, p.name), (p.usage && p.usage.plan) || p.plan ? $('span', { class: 'badge' }, (p.usage && p.usage.plan) || p.plan) : null),
     $('table', {}, ...S.offers.filter((o) => o.providerName === p.name).map((o) => $('tr', { class: o.unavailable ? 'err' : '' }, $('td', {}, $('b', {}, o.model)), $('td', {}, ...caps(o)), $('td', {}, status(o), ' ', level(o), o.unavailable ? ' — ' + o.unavailable : '', ...o.limits.map((l) => $('div', { class: 'muted' }, l)))))),
@@ -258,21 +286,43 @@ function renderRoles() {
     const role = P.roles.find((r) => r.id === def.id) || (P.roles.push({ id: def.id, chain: [] }), P.roles[P.roles.length - 1]);
     const eligible = S.offers.filter((o) => o.can[def.kind === 'image' ? 'image' : def.kind]);
     const pending = (o) => !o.enabled || (def.kind !== 'answer' && !o.agentEnabled);
-    const label = (o) => o.id + (o.plan ? '' : ' (per token)') + (pending(o) ? ' — enabled on save' : '');
-    const rows = role.chain.map((e, i) => $('tr', {},
-      $('td', { class: 'muted' }, String(i + 1) + '.'),
-      $('td', {}, $('select', { onchange: (ev) => { e.worker = ev.target.value; changed(); } }, ...eligible.map((o) => $('option', { value: o.id, selected: o.id === e.worker }, label(o))), eligible.some((o) => o.id === e.worker) ? null : $('option', { value: e.worker, selected: true }, e.worker + ' (gone — remove it)'))),
-      $('td', {}, $('select', { onchange: (ev) => { e.effort = ev.target.value || undefined; changed(); } }, $('option', { value: '' }, 'worker default'), ...S.efforts.map((x) => $('option', { value: x, selected: x === e.effort }, x)))),
-      $('td', {}, $('button', { class: 'icon', title: 'Up', disabled: i === 0, onclick: () => { role.chain.splice(i - 1, 0, role.chain.splice(i, 1)[0]); changed(); } }, '↑'), $('button', { class: 'icon', title: 'Down', disabled: i === role.chain.length - 1, onclick: () => { role.chain.splice(i + 1, 0, role.chain.splice(i, 1)[0]); changed(); } }, '↓'), $('button', { class: 'icon', title: 'Remove', onclick: () => { role.chain.splice(i, 1); changed(); } }, '✕'))));
+    const label = (o, adding = false) => o.id + (o.plan ? '' : ' (per token)') + (pending(o) ? (adding ? ' — enabled on save' : ' — not enabled: calls skip it until you Save (Save enables it)') : '');
+    const rows = role.chain.map((e, i) => {
+      const o = S.offers.find((x) => x.id === e.worker);
+      const levels = o ? o.levels : [];
+      const explicit = e.effort && e.effort !== 'worker';
+      let runs = e.effort === 'worker' ? (o && o.effort) : (e.effort || def.effort);
+      if (runs && levels.length) {
+        let clamped;
+        for (let n = S.efforts.indexOf(runs); n >= 0; n--) if (levels.includes(S.efforts[n])) { clamped = S.efforts[n]; break; }
+        runs = clamped || levels[0];
+      }
+      const replacement = !o && S.successors[e.worker];
+      const next = replacement && S.offers.find((x) => x.id === replacement);
+      return $('tr', {},
+        $('td', { class: 'muted' }, String(i + 1) + '.'),
+        $('td', {}, $('select', { onchange: (ev) => { e.worker = ev.target.value; changed(def.id); } }, ...eligible.map((x) => $('option', { value: x.id, selected: x.id === e.worker }, label(x))), eligible.some((x) => x.id === e.worker) ? null : $('option', { value: e.worker, selected: true }, o ? label(o) + ' — cannot serve this role' : e.worker + ' (gone — remove it)')),
+          next ? $('button', { class: 'secondary', onclick: () => { e.worker = replacement; changed(def.id); } }, 'Replace with ' + next.model) : null),
+        $('td', {}, $('select', { onchange: (ev) => { e.effort = ev.target.value || undefined; changed(def.id); } },
+          $('option', { value: '', selected: !e.effort }, 'role level (' + def.effort + ')'),
+          $('option', { value: 'worker', selected: e.effort === 'worker' }, "worker's level (" + ((o && o.effort) || 'none set') + ')'),
+          ...levels.map((x) => $('option', { value: x, selected: x === e.effort }, x)),
+          explicit && !levels.includes(e.effort) ? $('option', { value: e.effort, selected: true }, e.effort + ' (not supported)') : null),
+          ' ', $('span', { class: 'muted' }, 'runs at ' + (runs || 'no level'))),
+        $('td', {}, $('button', { class: 'icon', title: 'Up', disabled: i === 0, onclick: () => { role.chain.splice(i - 1, 0, role.chain.splice(i, 1)[0]); changed(def.id); } }, '↑'), $('button', { class: 'icon', title: 'Down', disabled: i === role.chain.length - 1, onclick: () => { role.chain.splice(i + 1, 0, role.chain.splice(i, 1)[0]); changed(def.id); } }, '↓'), $('button', { class: 'icon', title: 'Remove', onclick: () => { role.chain.splice(i, 1); changed(def.id); } }, '✕')));
+    });
     const unused = eligible.filter((o) => !role.chain.some((e) => e.worker === o.id));
-    const served = S.served[def.id] || { order: [], skipped: [] };
+    const served = S.served[def.id] || { order: [], levels: [], skipped: [] };
+    const serving = served.order.map((id, i) => { const o = S.offers.find((x) => x.id === id); return (o ? o.model : id.slice(id.indexOf('/') + 1)) + ' (' + served.levels[i] + ')'; });
     out.push($('div', { class: 'card role' + (role.off ? ' off' : '') },
       $('div', { class: 'row' }, $('b', {}, def.label), $('code', { class: 'muted' }, def.id), $('span', { class: 'badge' }, def.kind === 'answer' ? 'delegate' : def.kind === 'image' ? 'start_task · images' : 'start_task'),
-        $('label', { class: 'row', style: 'margin-left:auto' }, $('input', { type: 'checkbox', checked: !role.off, onchange: (ev) => { if (ev.target.checked) delete role.off; else role.off = true; changed(); } }), 'on')),
+        $('span', { class: 'badge' }, custom.has(def.id) ? 'Custom' : 'Template'),
+        custom.has(def.id) ? $('button', { class: 'secondary small', onclick: () => { role.chain = clone(S.base.roles.find((r) => r.id === def.id).chain); delete role.off; custom.delete(def.id); changed(); } }, 'Use template') : null,
+        $('label', { class: 'row', style: 'margin-left:auto' }, $('input', { type: 'checkbox', checked: !role.off, onchange: (ev) => { if (ev.target.checked) delete role.off; else role.off = true; changed(def.id); } }), 'on')),
       $('div', { class: 'muted' }, def.purpose),
       role.chain.length ? $('table', {}, rows) : $('div', { class: 'warn' }, eligible.length ? 'No models in the chain yet — add one below.' : def.kind === 'image' ? 'None of your providers can generate images (OpenAI Codex on a ChatGPT plan or Google AI can).' : def.kind === 'agent' ? 'None of your providers can run agent tasks.' : 'No providers yet.'),
-      unused.length ? $('div', { class: 'row' }, $('select', { id: 'add-' + def.id }, ...unused.map((o) => $('option', { value: o.id }, label(o)))), $('button', { class: 'secondary', onclick: () => { role.chain.push({ worker: document.getElementById('add-' + def.id).value, effort: def.effort }); changed(); } }, role.chain.length ? 'Add fallback' : 'Add model')) : null,
-      role.off ? null : $('div', { class: 'served' }, served.order.length ? [dirty ? 'Once saved, served by ' : 'Now served by ', $('b', {}, served.order[0]), served.order.length > 1 ? ', then ' + served.order.slice(1).join(' → ') : ''] : $('span', { class: 'err' }, 'Nothing can serve this right now.'), ...served.skipped.map((s) => $('div', { class: 'muted' }, 'Passed over — ' + s)))));
+      unused.length ? $('div', { class: 'row' }, $('select', { id: 'add-' + def.id }, ...unused.map((o) => $('option', { value: o.id }, label(o, true)))), $('button', { class: 'secondary', onclick: () => { role.chain.push({ worker: document.getElementById('add-' + def.id).value }); changed(def.id); } }, role.chain.length ? 'Add fallback' : 'Add model')) : null,
+      role.off ? null : $('div', { class: 'served' }, serving.length ? [dirty ? 'Once saved, served by ' : 'Now served by ', $('b', {}, serving[0]), serving.length > 1 ? ', then ' + serving.slice(1).join(' → ') : ''] : $('span', { class: 'err' }, 'Nothing can serve this right now.'), served.fallback && !dirty ? $('div', { class: 'warn' }, "None of this role's saved models is enabled as a worker any more, so it uses the template chain. Edit it and Save, or Use template.") : null, ...served.skipped.map((s) => $('div', { class: 'muted' }, 'Passed over — ' + s)))));
   }
   root.replaceChildren(...out);
 }
@@ -280,7 +330,7 @@ window.addEventListener('message', (ev) => {
   const m = ev.data;
   if (m.type === 'notSaved') { dirty = true; renderActions(); return; }
   if (m.type !== 'state') return;
-  S = m; if (!m.draft) { P = clone(m.policy); dirty = false; }
+  S = m; if (!m.draft) { P = clone(m.policy); custom = new Set(m.customRoles); dirty = false; }
   renderActions(); renderInventory(); renderThresholds(); renderRoles();
 });
 vscode.postMessage({ type: 'ready' });

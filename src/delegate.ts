@@ -759,7 +759,11 @@ export class DelegateServer implements vscode.Disposable {
       return {
         error:
           `No worker can serve role "${roleId}" now` +
-          (r.skipped.length ? `: ${r.skipped.map((s) => `${s.worker} — ${s.reason}`).join('; ')}` : ' — its chain is empty (CPPO: Orchestration).'),
+          (r.skipped.length
+            ? `: ${r.skipped.map((s) => `${s.worker} — ${s.reason}`).join('; ')}`
+            : def.kind === 'answer'
+              ? ' — no worker is enabled for it (CPPO: Orchestration, or Edit or Remove a Provider → Workers).'
+              : ` — no worker is enabled for agent tasks${def.kind === 'image' ? ' on a provider that generates images (Codex or Google AI)' : ''}: turn agent tasks on for one under Edit or Remove a Provider → Workers, or add one to the role in CPPO: Orchestration.`),
       };
     }
     return { ...r, role: roleId };

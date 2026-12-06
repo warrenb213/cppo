@@ -44,7 +44,7 @@ export interface RoleDef {
   label: string;
   kind: RoleKind;
   purpose: string;
-  /** Default effort for its entries. */
+  /** Thinking level for entries that follow the role's level. */
   effort: Effort;
   /** How well a worker suits it, for the default chain (higher first; 0 = leave out). */
   score: (w: Worker) => number;
@@ -52,7 +52,8 @@ export interface RoleDef {
 
 export interface RoleEntry {
   worker: string;
-  effort?: Effort;
+  /** Undefined follows the role's level; 'worker' uses its own level (possibly none); an Effort overrides both. */
+  effort?: Effort | 'worker';
 }
 
 export interface Role {
@@ -60,9 +61,15 @@ export interface Role {
   chain: RoleEntry[];
   /** Turned off by the user: the lead gets no such role. */
   off?: boolean;
+  /** Not saved (effectivePolicy): saved entries whose worker is no longer enabled. */
+  dropped?: string[];
+  /** Not saved: none of the saved entries is enabled any more, so the chain is the template's. */
+  fallback?: boolean;
 }
 
 export interface RolePolicy {
+  /** Stored roles format; older policies are migrated before use. */
+  v?: number;
   roles: Role[];
   /** Skip an entry whose plan has used more than this of a 5-hour window (100 = never skip). */
   skip5hPct: number;
@@ -72,6 +79,7 @@ export interface RolePolicy {
 
 export const DEFAULT_SKIP_5H = 95;
 export const DEFAULT_SKIP_WEEKLY = 90;
+export const ROLES_FORMAT = 2;
 
 const m = (w: Worker, re: RegExp) => re.test(w.model);
 /** Subscriptions first: the Anthropic login, Z.ai's Coding Plan, Codex on ChatGPT, Google AI. */
@@ -128,7 +136,7 @@ export const CATALOG: RoleDef[] = [
     label: 'Implement',
     kind: 'agent',
     purpose: 'Make a change in a scratch worktree, build and test it; the lead reviews the diff',
-    effort: 'medium',
+    effort: 'high',
     score: (w) => (m(w, workhorse) ? 8 : m(w, strongest) ? 6 : 3) + (w.preset === 'zai' ? 3 : 0) + (subscription(w) ? 2 : 0),
   },
   {
@@ -137,7 +145,7 @@ export const CATALOG: RoleDef[] = [
     label: 'Test and fix',
     kind: 'agent',
     purpose: 'Run the tests, fix what fails, report what was wrong',
-    effort: 'medium',
+    effort: 'high',
     score: (w) => (m(w, workhorse) ? 8 : isFast(w) ? 4 : 5) + (w.preset === 'zai' ? 3 : 0) + (subscription(w) ? 2 : 0),
   },
   {
@@ -146,7 +154,7 @@ export const CATALOG: RoleDef[] = [
     label: '2D art',
     kind: 'image',
     purpose: 'Raster images — sprites, textures, concept art, icons — generated and saved as files in the worktree',
-    effort: 'medium',
+    effort: 'high',
     // Codex's images rank ahead: Google's JPEGs cannot have real transparency.
     score: (w) => w.kind === 'google' ? (/gemini/i.test(w.model) ? 3 : 1) + (subscription(w) ? 2 : 0) : (m(w, workhorse) ? 6 : 4) + (subscription(w) ? 2 : 0),
   },
@@ -156,7 +164,7 @@ export const CATALOG: RoleDef[] = [
     label: 'Vector art',
     kind: 'agent',
     purpose: 'SVG icons, diagrams and simple vector art, written as files in the worktree',
-    effort: 'medium',
+    effort: 'high',
     score: (w) => (m(w, workhorse) ? 7 : m(w, strongest) ? 6 : 3) + (w.kind === 'codex' ? 2 : 0) + (subscription(w) ? 2 : 0),
   },
 ];
@@ -176,6 +184,18 @@ const MAX_CHAIN = 4;
 function generation(model: string): number {
   const m = /(\d+)(?:[.-](\d+))?/.exec(model.replace(/^[a-z]+-(?=\d)/i, ''));
   return m ? Number(m[1]) + (m[2] ? Number(`0.${m[2]}`) : 0) : 0;
+}
+
+/** The newest later generation in the same model family, on the same provider. */
+export function successor(missingId: string, offers: Array<{ id: string; model: string }>): string | undefined {
+  const slash = missingId.indexOf('/');
+  if (slash < 0) return undefined;
+  const provider = missingId.slice(0, slash);
+  const model = missingId.slice(slash + 1);
+  const family = (name: string) => name.replace(/\d+(?:[.-]\d+)?/, '#');
+  return offers
+    .filter((o) => o.id.split('/')[0] === provider && family(o.model) === family(model) && generation(o.model) > generation(model))
+    .sort((a, b) => generation(b.model) - generation(a.model))[0]?.id;
 }
 
 /** At most this many entries of one provider in a template chain: its fallbacks are other providers. */
@@ -203,17 +223,55 @@ export function defaultPolicy(workers: Worker[]): RolePolicy {
           chain.push(w);
         }
       }
-      return { id: def.id, chain: chain.map((w) => ({ worker: w.id, effort: def.effort })) };
+      return { id: def.id, chain: chain.map((w) => ({ worker: w.id })) };
     }),
     skip5hPct: DEFAULT_SKIP_5H,
     skipWeeklyPct: DEFAULT_SKIP_WEEKLY,
   };
 }
 
+/** Preserve old entry choices, but let unedited and wholly unavailable roles follow the template again. */
+export function migrateRoles(saved: RolePolicy, workers: Worker[]): RolePolicy {
+  if (saved.v === ROLES_FORMAT) return saved;
+  const oldDefaults: Record<string, Effort> = {
+    quick: 'low', 'second-opinion': 'medium', review: 'high', 'hard-reasoning': 'max',
+    implement: 'medium', 'test-and-fix': 'medium', '2d-art': 'medium', 'vector-art': 'medium',
+  };
+  const template = defaultPolicy(workers);
+  const ids = new Set(workers.map((w) => w.id));
+  // A model no longer enabled is replaced by its newer, enabled version (glm-5.3 → glm-5.4), else
+  // dropped: the old format kept such entries around silently, and every call would now list them.
+  const current = (e: RoleEntry, chain: RoleEntry[]): RoleEntry | undefined => {
+    if (ids.has(e.worker)) return e;
+    const next = successor(e.worker, workers);
+    return next && !chain.some((x) => x.worker === next) ? { ...e, worker: next } : undefined;
+  };
+  const roles = saved.roles.map((r): Role => ({
+    ...r,
+    chain: r.chain
+      .map((e) => current(e, r.chain))
+      .filter((e): e is RoleEntry => Boolean(e))
+      .filter((e, i, all) => all.findIndex((x) => x.worker === e.worker) === i)
+      .map((e) => {
+        const { effort, ...entry } = e;
+        if (effort === undefined) return { ...entry, effort: 'worker' as const };
+        return effort === oldDefaults[r.id] ? entry : { ...entry, effort };
+      }),
+  })).filter((r) => {
+    if (r.off) return true;
+    if (!r.chain.some((e) => ids.has(e.worker))) return false;
+    const base = template.roles.find((b) => b.id === r.id);
+    return !(base && r.chain.length === base.chain.length && r.chain.every((e, i) => e.worker === base.chain[i].worker && e.effort === undefined));
+  });
+  return { ...saved, roles, v: ROLES_FORMAT };
+}
+
 /**
  * The saved policy with the catalog's roles filled in and entries for workers
- * that no longer exist dropped. A role the user never edited follows the
- * template, so a newly enabled worker shows up in it.
+ * that no longer exist dropped (listed in `dropped`, so the lead and the panel
+ * can say why). A role the user never edited follows the template, so a newly
+ * enabled worker shows up in it — and so does a role none of whose saved
+ * workers is enabled any more (`fallback`), rather than serving no one.
  */
 export function effectivePolicy(saved: RolePolicy | undefined, workers: Worker[]): RolePolicy {
   const template = defaultPolicy(workers);
@@ -224,8 +282,13 @@ export function effectivePolicy(saved: RolePolicy | undefined, workers: Worker[]
     skipWeeklyPct: saved.skipWeeklyPct ?? DEFAULT_SKIP_WEEKLY,
     roles: CATALOG.map((def) => {
       const mine = saved.roles.find((r) => r.id === def.id);
-      if (!mine) return template.roles.find((r) => r.id === def.id)!;
-      return { ...mine, chain: mine.chain.filter((e) => ids.has(e.worker)) };
+      const fromTemplate = template.roles.find((r) => r.id === def.id)!;
+      if (!mine) return fromTemplate;
+      const chain = mine.chain.filter((e) => ids.has(e.worker));
+      const dropped = mine.chain.filter((e) => !ids.has(e.worker)).map((e) => e.worker);
+      if (!dropped.length) return { id: mine.id, chain, ...(mine.off && { off: true }) };
+      if (!chain.length && !mine.off) return { ...fromTemplate, dropped, fallback: true };
+      return { id: mine.id, chain, dropped, ...(mine.off && { off: true }) };
     }),
   };
 }
@@ -258,7 +321,12 @@ export function candidates(
   if (!def || !role || role.off) return undefined;
   const ok: Array<Candidate & { pressure: number }> = [];
   const later: Array<Candidate & { pressure: number }> = [];
-  const skipped: Skip[] = [];
+  const why = !role.fallback
+    ? ''
+    : role.chain.length
+      ? ', nor is any other model of this role, so it uses the template chain'
+      : `, and no enabled worker${def.kind === 'answer' ? '' : ' with agent tasks on'} suits this role — enable one (Edit or Remove a Provider)`;
+  const skipped: Skip[] = (role.dropped ?? []).map((worker) => ({ worker, reason: `not enabled as a worker any more${why} (CPPO: Orchestration)` }));
   for (const e of role.chain) {
     const w = workers.find((x) => x.id === e.worker);
     if (!w) continue;
@@ -285,8 +353,7 @@ export function candidates(
       pressure = Math.max(pressure, win.usedPct / Math.max(limit, 1));
       if (win.usedPct >= limit && !over) over = `${w.providerName} ${win.label} at ${Math.round(win.usedPct)}% (threshold ${limit}%)`;
     }
-    // The entry's own level, else the worker's default (set with its workers).
-    const c = { worker: w, effort: e.effort ?? w.effort, pressure };
+    const c = { worker: w, effort: e.effort === 'worker' ? w.effort : (e.effort ?? def.effort), pressure };
     if (over) {
       skipped.push({ worker: e.worker, reason: over });
       later.push(c);

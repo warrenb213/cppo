@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.24.0 — 2026-12-05
+
+### Changed
+
+- **Roles follow your workers unless you've customised them.** Saving the Orchestration panel used to store all eight roles, so none of them changed again when your workers did. Now:
+  - only the roles you changed are saved; the others keep following the template built from your enabled workers. Each role is marked *Template* or *Custom*, and a custom one has *Use template*;
+  - turning a worker off under *Edit or Remove a Provider* (or turning off its agent tasks) also removes it from your custom roles, with a notice; a role left empty follows the template again. Before, the panel kept it in the chain, calls skipped it, and the next Save turned it back on;
+  - an entry whose model your provider no longer offers is marked *gone*, with *Replace with* its newer version on the same provider when there is one (glm-5.3 → glm-5.4).
+- **One rule for thinking levels.** An entry runs at its role's level unless you set one for it, or set it to *worker's level* — the level you chose for that worker under *Edit or Remove a Provider*, which otherwise applies when the lead names the worker directly. The template and *Add fallback* used to copy the role's level into every entry, so the worker's level was ignored for role calls, and nothing said which applied. The panel now offers only the levels a model takes and shows the one each entry runs at, also in *Now served by*.
+- **High is the default level for implement, test-and-fix, 2D art and vector art** (was medium), like review. It costs more time and quota per task: Codex runs longer and uses its 5-hour window faster; GLM consultations get a 12K-token thinking budget instead of 4K.
+- **Saved roles move to the new format once, automatically:**
+  - an entry at its role's old default level now follows the role's level, so medium entries of the four build and art roles become high;
+  - an entry without a level keeps the worker's level;
+  - a model no longer enabled is replaced by its newer enabled version where there is one, otherwise removed;
+  - a role left empty, or identical to the template, follows the template again.
+
+### Fixed
+
+- **A role whose saved models were all turned off no longer serves no one.** Roles saved in the Orchestration panel keep the models they named. After the models enabled as workers changed (here GLM-5.3 → GLM-5.4 and Codex down to gpt-6-astra), every entry of `implement` pointed at a model that was no longer enabled. Each was dropped without a word, and `start_task(role: "implement")` failed with "its chain is empty". Now:
+  - a role none of whose saved models is enabled uses the template's chain over the current workers;
+  - each dropped entry is listed as passed over, *not enabled as a worker any more*, in answers, task reports and `list_roles`; when nothing enabled suits the role either (say, no worker with agent tasks on), the message says to enable one;
+  - the panel's *Now served by* is computed over the enabled workers, so it matches what calls get, and a role on the template's chain says so.
+  - a build or art role with no worker enabled for agent tasks says that, instead of "its chain is empty".
+
 ## 1.23.0 — 2026-12-05
 
 ### Added

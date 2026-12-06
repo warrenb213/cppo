@@ -8,7 +8,7 @@ import { LOGIN_PROVIDER } from './delegate';
 import type { Worker, WorkerSource } from './delegate';
 import { maxRunningTasks, type AgentRunSpec } from './agentTasks';
 import type { RolePolicy } from './roles';
-import { asEffort, Effort, THINKING_BUDGET, workerEfforts } from './roles';
+import { asEffort, Effort, migrateRoles, roleDef, ROLES_FORMAT, THINKING_BUDGET, workerEfforts } from './roles';
 import { HostState } from './hostState';
 import { readIdentity } from './accounts';
 import { allWorkingDirs, workingRoot } from './workdir';
@@ -710,6 +710,8 @@ export interface ModelOffer {
   agentEnabled: boolean;
   /** Its default thinking level, when one is set (see Provider.workerEfforts). */
   effort?: Effort;
+  /** Codex or Google AI: the thinking levels this model takes. */
+  efforts?: string[];
 }
 
 export class ProviderManager implements vscode.Disposable, WorkerSource {
@@ -748,11 +750,15 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
   private async save(list: Provider[]): Promise<void> {
     const email = this.email();
     if (!email) throw new Error('This window has no signed-in account — providers belong to an account.');
+    const before = this.workers();
+    // Migrate against the old workers, before the edit can remove them.
+    const roles = this.rolePolicy();
     list.sort((a, b) => a.name.localeCompare(b.name));
     const all = this.state.get<Record<string, Provider[]>>('claudeProfiles.providers', {});
     if (list.length > 0) all[email] = list;
     else delete all[email];
     await this.state.update('claudeProfiles.providers', all);
+    await this.pruneRoles(before, roles);
   }
 
   /**
@@ -906,10 +912,13 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
   private async setLoginWorkers(models: string[]): Promise<void> {
     const email = this.email();
     if (!email) return;
+    const before = this.workers();
+    const roles = this.rolePolicy();
     const all = this.state.get<Record<string, string[]>>('claudeProfiles.loginWorkers', {});
     if (models.length > 0) all[email] = models;
     else delete all[email];
     await this.state.update('claudeProfiles.loginWorkers', all);
+    await this.pruneRoles(before, roles);
     this.onDidChange.fire();
   }
 
@@ -1154,7 +1163,7 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
         if (isCodex(p) && p.codexImages === undefined) limits.push('images: not checked yet');
         out.push({
           id: workerId(p, c.model), providerId: p.id, providerName: p.name, model: c.model, note: c.note,
-          ...(isCodex(p) && { kind: 'codex' as const }), ...(isGoogle(p) && { kind: 'google' as const, noShell: true, usageScope: p.googleModels?.find((m) => m.id === c.model)?.usageScope }), ...(p.preset && { preset: p.preset }), plan,
+          ...(isCodex(p) && { kind: 'codex' as const, efforts: cm?.efforts }), ...(isGoogle(p) && { kind: 'google' as const, efforts: p.googleModels?.find((m) => m.id === c.model)?.efforts, noShell: true, usageScope: p.googleModels?.find((m) => m.id === c.model)?.usageScope }), ...(p.preset && { preset: p.preset }), plan,
           can: { answer: true, agent: true, image, vision: isGoogle(p) ? /gemini|claude/i.test(c.model) : isCodex(p) ? Boolean(cm?.vision) : /claude/i.test(c.model) || isNative(p) },
           limits,
           enabled: on.has(c.model), agentEnabled: agentOn.has(c.model), effort: asEffort(p.workerEfforts?.[c.model]),
@@ -1350,7 +1359,41 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
   /** WorkerSource: this account's roles on this host, as the orchestration panel saved them. */
   rolePolicy(): RolePolicy | undefined {
     const email = this.email();
-    return email ? this.state.get<Record<string, RolePolicy>>('claudeProfiles.roles', {})[email] : undefined;
+    if (!email) return undefined;
+    const all = this.state.get<Record<string, RolePolicy>>('claudeProfiles.roles', {});
+    const saved = all[email];
+    if (!saved || saved.v === ROLES_FORMAT) return saved;
+    const migrated = migrateRoles(saved, this.workers());
+    all[email] = migrated;
+    void this.state.update('claudeProfiles.roles', all).catch((err) => log(`roles: could not save format 2 — ${(err as Error).message}`));
+    log('roles: moved to format 2');
+    return migrated;
+  }
+
+  /** Remove workers deliberately turned off, so saving roles cannot silently turn them back on. */
+  private async pruneRoles(before: Worker[], saved: RolePolicy | undefined): Promise<void> {
+    if (!saved) return;
+    const after = new Map(this.workers().map((w) => [w.id, w]));
+    const removed = new Set(before.filter((w) => !after.has(w.id)).map((w) => w.id));
+    const agentOff = new Set(before.filter((w) => w.agent && after.has(w.id) && !after.get(w.id)!.agent).map((w) => w.id));
+    if (!removed.size && !agentOff.size) return;
+    const models = new Set<string>();
+    const affected = new Set<string>();
+    const roles = saved.roles.flatMap((r) => {
+      const chain = r.chain.filter((e) => {
+        if (!removed.has(e.worker) && !(roleDef(r.id)?.kind !== 'answer' && agentOff.has(e.worker))) return true;
+        models.add(before.find((w) => w.id === e.worker)!.model);
+        affected.add(roleDef(r.id)?.label ?? r.id);
+        return false;
+      });
+      if (chain.length === r.chain.length) return [r];
+      return !r.off && !chain.length ? [] : [{ ...r, chain }];
+    });
+    if (!affected.size) return;
+    await this.saveRolePolicy({ ...saved, roles });
+    void vscode.window.showInformationMessage(
+      `Roles updated in CPPO: Orchestration: ${[...models].join(', ')} removed from ${[...affected].join(', ')} — turned off as workers or for agent tasks. The roles left empty follow the template again.`
+    );
   }
 
   /** Saves this account's roles (undefined = back to the template). */
@@ -1358,7 +1401,7 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
     const email = this.email();
     if (!email) throw new Error('This window has no signed-in account — roles belong to an account.');
     const all = this.state.get<Record<string, RolePolicy>>('claudeProfiles.roles', {});
-    if (policy) all[email] = policy;
+    if (policy) all[email] = { ...policy, v: ROLES_FORMAT };
     else delete all[email];
     await this.state.update('claudeProfiles.roles', all);
     this.onDidChange.fire();
@@ -2687,7 +2730,7 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
     for (;;) {
       const row = await vscode.window.showQuickPick<Row>(
         [
-          { label: '$(check) Done', description: 'keep these levels', detail: 'A role with a level of its own always uses that one' },
+          { label: '$(check) Done', description: 'keep these levels', detail: 'Roles otherwise use their own level (CPPO: Orchestration).' },
           ...offered.map((p) => ({
             label: p.agent ? `${p.model} (+agent)` : p.model,
             description: levels[p.model] ?? 'Default',
@@ -2697,7 +2740,7 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
         ],
         {
           title: `${name}: thinking level for its workers`,
-          placeHolder: "Each worker's default when no role sets one. Pick a worker to change it; Esc keeps the levels as they were.",
+          placeHolder: "Used when the lead names the worker directly and by role entries set to \"worker's level\"; roles otherwise use their own level (CPPO: Orchestration). Pick a worker; Esc keeps the levels.",
         }
       );
       if (!row) return undefined;
@@ -2705,7 +2748,7 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
       const p = row.pick;
       const level = await vscode.window.showQuickPick<vscode.QuickPickItem & { effort?: Effort }>(
         [
-          { label: '$(circle-small) Default', description: 'the role decides; none when called directly' },
+          { label: '$(circle-small) Default', description: "no level when named directly or set to worker's level in a role" },
           ...p.levels.map((effort) => ({
             label: effort,
             description: [
