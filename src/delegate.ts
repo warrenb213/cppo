@@ -7,8 +7,8 @@ import { spawn } from 'child_process';
 import { claudeShellArgs } from './cli';
 import { decideStop, readTranscriptTail, sessionTasks } from './handoff';
 import { log } from './log';
-import { TASK_LIMITS, type AgentTasks } from './agentTasks';
-import { UsageBook, zaiQuota, fromRateLimitInfo, claudeCodeUsage } from './usage';
+import { quotaInfo, TASK_LIMITS, type AgentTasks, type QuotaHooks } from './agentTasks';
+import { UsageBook, zaiQuota, fromRateLimitInfo, claudeCodeUsage, type UsageEntry, type UsageWindow } from './usage';
 import { AgyContext, AgyModel, agySignedIn, agyUsage, callAgyWorker } from './agy';
 import { callCodexWorker, CodexContext, codexUsage } from './codex';
 import { candidates, CATALOG, clampEffort, Effort, effectivePolicy, roleDef, RolePolicy, Skip, THINKING_BUDGET, worthFallingBack } from './roles';
@@ -283,6 +283,8 @@ export class DelegateServer implements vscode.Disposable {
   private calls = 0;
   private readonly stopBlocks = new Map<string, number>();
   readonly usage = new UsageBook();
+  /** Exhaustion is shared by every model on a plan, or by Google's model group. */
+  private readonly exhaustedPlans = new Map<string, number>();
   /** This window's latest consultations, oldest first. */
   readonly consults: Consult[] = [];
   readonly onDidConsult = new vscode.EventEmitter<Consult>();
@@ -659,7 +661,6 @@ export class DelegateServer implements vscode.Disposable {
         if (name === 'start_task') {
           const routed = await this.route(args, 'agent');
           if ('error' in routed) return text(routed.error, true);
-          // A task is long: it starts on the first entry that can run now (no retry mid-run).
           const { worker: w, effort } = routed.order[0];
           const passed = routed.skipped.map((x) => `${x.worker} skipped: ${x.reason}`);
           const task = typeof args.task === 'string' ? args.task.trim() : '';
@@ -710,18 +711,25 @@ export class DelegateServer implements vscode.Disposable {
     const notes = routed.skipped.map((s) => `${s.worker} skipped: ${s.reason}`);
     for (let i = 0; i < routed.order.length; i++) {
       const { worker: w, effort } = routed.order[i];
+      const blocked = this.blocked(w.id);
+      if (blocked) {
+        notes.push(`${w.id} skipped: ${blocked}`);
+        continue;
+      }
       const r = await this.consultOnce(w, effort, task, context, maxTokens, caller, routed.role);
       if ('answer' in r) {
         const via = routed.role ? ` · role ${routed.role}${effort ? `, effort ${effort}` : ''}` : effort ? ` · effort ${effort}` : '';
         return text(`${r.answer || '(empty answer)'}\n\n— ${w.id}${via} · ${r.meta}${notes.length ? `\n(${notes.join('; ')})` : ''}`);
       }
       notes.push(`${w.id} failed: ${r.error}`);
-      if (!routed.role || i === routed.order.length - 1 || !worthFallingBack(r.error)) {
+      const quota = quotaInfo(r.error);
+      if (quota) await this.exhausted(w.id, quota.until, r.error);
+      if (!routed.role || i === routed.order.length - 1 || (!quota && !worthFallingBack(r.error))) {
         return text(`Worker ${w.id} failed: ${r.error}${notes.length > 1 ? `\n(${notes.slice(0, -1).join('; ')})` : ''}`, true);
       }
       log(`workers: role ${routed.role}: ${w.id} failed (${r.error.slice(0, 120)}), falling back to ${routed.order[i + 1].worker.id}`);
     }
-    return text('No worker could serve it.', true);
+    return text(`No worker could serve it.${notes.length ? `\n(${notes.join('; ')})` : ''}`, true);
   }
 
   /**
@@ -743,6 +751,20 @@ export class DelegateServer implements vscode.Disposable {
       if (!w) {
         const ids = ws.filter((x) => kind === 'answer' || x.agent).map((x) => x.id);
         return { error: `No ${kind === 'agent' ? 'agent-task ' : ''}worker "${String(args.worker ?? '')}". Pass \`role\` (see list_roles) or one of: ${ids.join(', ') || 'none'}.` };
+      }
+      // The usage report this decides on (cached five minutes): a fresh window has none yet.
+      await this.refreshUsage(false, w.providerId).catch((err) => log(`workers: usage read for ${w.id} failed — ${(err as Error).message}`));
+      const blocked = this.blocked(w.id);
+      if (blocked) {
+        if (kind === 'agent' && vscode.workspace.getConfiguration('cppo').get<string>('agentTasks.onQuota', 'continue') === 'continue') {
+          const next = await this.next('implement', [w.id]);
+          const replacement = ws.find((x) => x.id === next?.worker);
+          if (replacement) return {
+            order: [{ worker: replacement, effort: next?.effort }], role: 'implement',
+            skipped: [{ worker: w.id, reason: `${w.id}'s plan is used up — ${blocked}; started on ${replacement.id} instead` }],
+          };
+        }
+        return { error: `${w.id}: ${blocked}` };
       }
       return { order: [{ worker: w, effort: w.effort }], skipped: [] };
     }
@@ -791,6 +813,11 @@ export class DelegateServer implements vscode.Disposable {
     const out = new Map<string, string>();
     const codex = new Map<string, boolean>();
     for (const w of ws) {
+      const blocked = this.blocked(w.id);
+      if (blocked) {
+        out.set(w.id, blocked);
+        continue;
+      }
       if (w.kind === 'login') {
         if (!this.source.loginDir()) out.set(w.id, "this window's account has no directory of its own");
       } else if (w.kind === 'codex') {
@@ -882,15 +909,102 @@ export class DelegateServer implements vscode.Disposable {
     }
   }
 
-  /** Plan usage, freshened when older than five minutes (or now, with `force`) — Codex, Google AI and Z.ai can be read any time. */
-  async refreshUsage(force = false): Promise<void> {
+  private planKey(w: Worker): string {
+    return `${w.providerName}|${w.kind === 'google' ? w.usageScope ?? '' : ''}`;
+  }
+
+  blocked(workerId: string): string | undefined {
+    const w = this.source.workers().find((x) => x.id === workerId);
+    if (!w) return undefined;
+    const key = this.planKey(w);
+    const scope = w.kind === 'google' ? w.usageScope : undefined;
+    const hhmm = (at: number) => new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+    const until = this.exhaustedPlans.get(key);
+    if (until && until <= Date.now()) this.exhaustedPlans.delete(key);
+    else if (until) return `${w.providerName}${scope ? ` (${scope} models)` : ''} quota used up — resets ${hhmm(until)}`;
+    // Also a plan its own recent report shows at the hand-off share: past 100% some plans keep serving on
+    // paid credits (Google AI's "AI credits"), so waiting for a failure would spend them.
+    const cfg = vscode.workspace.getConfiguration('cppo');
+    const limit = cfg.get<number>('agentTasks.handoffAtPct', 97);
+    const usage = this.usage.get(w.providerName);
+    if (cfg.get<string>('agentTasks.onQuota', 'continue') !== 'continue' || limit >= 100 || !usage || Date.now() - usage.at > 15 * 60_000) return undefined;
+    const full = this.fullestWindow(w, usage);
+    if (!full || full.usedPct < limit) return undefined;
+    return `${w.providerName}${scope ? ` (${scope} models)` : ''} at ${Math.round(full.usedPct)}% of ${full.label}${full.resetsAt ? ` — resets ${hhmm(full.resetsAt)}` : ''}`;
+  }
+
+  /** The fullest current window of a worker's plan that applies to it (its Google model group; for Codex, not another model's bucket). */
+  private fullestWindow(w: Worker, usage: UsageEntry): UsageWindow | undefined {
+    // Codex lists model-specific buckets as "<limit name>: per 5 hours": only this model's own count here,
+    // so a full bucket of another model can't stop a healthy run.
+    const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
+    const ownBucket = (label: string) => w.kind !== 'codex' || !label.includes(': ') || norm(label.split(': ')[0]).includes(norm(w.model));
+    const windows = usage.windows.filter((win) => (!win.scope || win.scope === w.usageScope) && ownBucket(win.label) &&
+      (!win.resetsAt || win.resetsAt > Date.now()));
+    return windows.reduce<UsageWindow | undefined>((a, b) => !a || b.usedPct > a.usedPct ? b : a, undefined);
+  }
+
+  async exhausted(workerId: string, until: number | undefined, why: string): Promise<number> {
+    const w = this.source.workers().find((x) => x.id === workerId);
+    const key = w ? this.planKey(w) : undefined;
+    const previous = key ? this.exhaustedPlans.get(key) ?? 0 : 0;
+    // Block before the forced read awaits I/O, so another call cannot enter this plan meanwhile.
+    const marked = Math.max(previous, until && until > Date.now() ? until : Date.now() + 60 * 60_000);
+    if (key) this.exhaustedPlans.set(key, marked);
+    if (!until || until <= Date.now()) {
+      until = Date.now() + 60 * 60_000;
+      try {
+        const pressure = await this.pressure(workerId);
+        if (pressure?.resetsAt && pressure.resetsAt > Date.now()) until = pressure.resetsAt;
+      } catch (err) {
+        log(`workers: ${workerId}: quota reset read failed — ${(err as Error).message}`);
+      }
+    }
+    if (key) {
+      const current = this.exhaustedPlans.get(key);
+      until = Math.max(until, previous, current !== marked ? current ?? 0 : 0);
+      this.exhaustedPlans.set(key, until);
+      log(`workers: ${workerId}: ${this.blocked(workerId)} — ${why}`);
+    }
+    return until;
+  }
+
+  async next(role: string, exclude: string[]): ReturnType<QuotaHooks['next']> {
+    const ws = this.source.workers();
+    await this.refreshUsage();
+    const unavailable = await this.unavailable(ws);
+    const r = candidates(this.policy(), role, ws, (p) => this.usage.get(p), (w) =>
+      exclude.includes(w.id) ? 'already tried in this hand-off line' : unavailable.get(w.id));
+    const next = r?.order[0];
+    return next ? {
+      worker: next.worker.id, effort: next.effort,
+      note: r?.skipped.map((s) => `${s.worker} skipped: ${s.reason}`).join('; ') ?? '',
+    } : undefined;
+  }
+
+  async pressure(workerId: string): ReturnType<QuotaHooks['pressure']> {
+    const w = this.source.workers().find((x) => x.id === workerId);
+    if (!w || !(w.kind === 'login' || w.kind === 'google' || (w.kind === 'codex' && w.plan) || w.preset === 'zai')) return undefined;
+    const before = this.usage.get(w.providerName);
+    await this.refreshUsage(true, w.providerId);
+    const usage = this.usage.get(w.providerName);
+    if (!usage || usage === before) return undefined; // a failed forced read cannot justify stopping work
+    const fullest = this.fullestWindow(w, usage);
+    return fullest ? { pct: fullest.usedPct, label: `${w.providerName} ${fullest.label}`, resetsAt: fullest.resetsAt } : undefined;
+  }
+
+  /** Plan usage, freshened when older than five minutes (or now, with `force`). A filter reads only that provider. */
+  async refreshUsage(force = false, providerId?: string): Promise<void> {
     // The Anthropic plan: Claude Code's own cached report, whenever it's fresher than what we have.
-    const { dirs, email } = this.source.claudeUsageDirs();
-    const cc = claudeCodeUsage(dirs, email);
-    const had = this.usage.get(LOGIN_PROVIDER);
-    if (cc && (!had || cc.at > had.at)) this.usage.set(LOGIN_PROVIDER, cc);
+    if (!providerId || this.source.workers().some((w) => w.providerId === providerId && w.kind === 'login')) {
+      const { dirs, email } = this.source.claudeUsageDirs();
+      const cc = claudeCodeUsage(dirs, email);
+      const had = this.usage.get(LOGIN_PROVIDER);
+      if (cc && (force || !had || cc.at > had.at)) this.usage.set(LOGIN_PROVIDER, cc);
+    }
     const seen = new Set<string>();
     for (const w of this.source.workers()) {
+      if (providerId && w.providerId !== providerId) continue;
       if ((w.preset !== 'zai' && w.kind !== 'codex' && w.kind !== 'google') || seen.has(w.providerId)) continue;
       seen.add(w.providerId);
       const e = this.usage.get(w.providerName);

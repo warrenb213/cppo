@@ -318,7 +318,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     windowWorkingDir(context),
     (id) => providers.agentSpec(id),
     (): { url: string; token: string } | undefined => workers.workerAccess(),
-    (worker: string, inTok: number, outTok: number): void => workers.usage.count(worker, 'task', inTok, outTok)
+    (worker: string, inTok: number, outTok: number): void => workers.usage.count(worker, 'task', inTok, outTok),
+    {
+      exhausted: (worker, until, why) => workers.exhausted(worker, until, why),
+      blocked: (worker) => workers.blocked(worker),
+      next: (role, exclude) => workers.next(role, exclude),
+      pressure: (worker) => workers.pressure(worker),
+    }
   );
   const workers: DelegateServer = new DelegateServer(providers, () => providers.ownConfigDir(), agentTasks);
   const transcripts: Transcripts = new Transcripts(agentTasks, workers);

@@ -2,7 +2,7 @@
   "name": "cppo",
   "displayName": "CPPO — Claude Parallel Profile Orchestration",
   "description": "Make Claude Code the lead of a multi-model team. The Claude in your chat hands focused questions and real, sandboxed coding work to the other models you use — GLM on Z.ai, GPT through OpenAI Codex, Gemini through Google AI, Claude on your own plan — routes each kind of work by rules you set once, and reviews every change before it reaches your code. Underneath: a different Claude account in each VS Code window, with one shared conversation history.",
-  "version": "1.24.0",
+  "version": "1.25.0",
   "publisher": "BeboutItSolutions",
   "icon": "images/icon.png",
   "repository": {
@@ -70,6 +70,19 @@
           "minimum": 1,
           "maximum": 8,
           "markdownDescription": "How many agent tasks run at once in a window; more are queued and start as one finishes. Each running task has its own worktree and processes (a build or test run uses CPU and memory), and tasks on the same plan share its usage windows."
+        },
+        "cppo.agentTasks.onQuota": {
+          "type": "string",
+          "enum": ["continue", "stop"],
+          "default": "continue",
+          "markdownDescription": "When a task's plan runs out (or reaches handoffAtPct), continue it on the next worker of its role that has usage left. Choose stop to stop the run and keep its changes."
+        },
+        "cppo.agentTasks.handoffAtPct": {
+          "type": "number",
+          "default": 97,
+          "minimum": 50,
+          "maximum": 100,
+          "markdownDescription": "While a task runs, CPPO checks its plan's usage every 10 minutes and hands off at this percentage of a usage window. Set 100 to hand off only when the plan actually runs out."
         },
         "cppo.agentTasks.teamMode": {
           "type": "string",

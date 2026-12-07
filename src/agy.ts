@@ -482,8 +482,11 @@ export async function callAgyWorker(
     // unstructured OAuth output indicate that the CLI entered its login flow.
     if (signInPrompt(r.stderr) || (!result?.status && signInPrompt(r.stdout))) throw new Error("Google AI isn't signed in");
     if (r.timedOut) throw new Error('Google AI timed out');
-    if (r.code !== 0) throw new Error(`agy exited with ${r.code}: ${r.stderr.trim()}`);
-    if (result?.status !== 'SUCCESS') throw new Error(`Google AI run failed: ${result?.status ?? (r.stderr.trim() || 'invalid JSON result')}`);
+    // agy's own reason (e.g. "Individual quota reached … Resets in 2h19m") — what quota fallback reads.
+    const failure = result && result.status !== 'SUCCESS' ? (result as { error?: unknown }).error : undefined;
+    const reason = typeof failure === 'string' && failure.trim() ? failure.trim() : undefined;
+    if (r.code !== 0) throw new Error(`agy exited with ${r.code}: ${reason ?? r.stderr.trim()}`);
+    if (result?.status !== 'SUCCESS') throw new Error(`Google AI run failed: ${reason ?? result?.status ?? (r.stderr.trim() || 'invalid JSON result')}`);
     const denied = deniedOf(result);
     const text = result.response ?? '';
     if (!text.trim()) {
@@ -602,11 +605,17 @@ function agyBrainDir(home: string | undefined, conversationId: string): string |
   return path.resolve(home ?? os.homedir(), '.gemini', 'antigravity-cli', 'brain', conversationId);
 }
 
+/** Full member transcript, shared by live rendering and the task's saved copy. */
+export function agyTranscriptPath(home: string | undefined, conversationId: string): string | undefined {
+  const dir = agyBrainDir(home, conversationId);
+  return dir ? path.join(dir, '.system_generated', 'logs', 'transcript_full.jsonl') : undefined;
+}
+
 /** Member usage is absent from the coordinator's result; sum each member's API responses. */
 export async function collectAgyUsage(home: string | undefined, conversationId: string): Promise<AgyUsage | undefined> {
-  const dir = agyBrainDir(home, conversationId);
-  if (!dir) return undefined;
-  const input = fs.createReadStream(path.join(dir, '.system_generated', 'logs', 'transcript_full.jsonl'), { encoding: 'utf8' });
+  const file = agyTranscriptPath(home, conversationId);
+  if (!file) return undefined;
+  const input = fs.createReadStream(file, { encoding: 'utf8' });
   const lines = createInterface({ input, crlfDelay: Infinity });
   const usage = { input_tokens: 0, output_tokens: 0, thinking_tokens: 0 };
   try {

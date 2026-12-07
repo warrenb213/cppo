@@ -9,9 +9,10 @@ import { log } from './log';
 import { MCP_CALL_TIMEOUT_MS } from './delegate';
 import { claudeShellArgs } from './cli';
 import { fence, details, clip } from './transcripts';
-import { AgyContext, AgyModel, AgyEvent, AgyDenied, agyAgentArgs, agyConfinedSettings, agyPromptArgs, agyRunEnv, agySlug, collectAgyImages, collectAgyUsage, deniedOf, describeDenied, parseAgyLine, removeAgyMcpConfig, writeAgyMcpConfig, writeAgySettings } from './agy';
-import { AGENT_DISABLED, CodexContext, CodexEvent, CodexTeamUsage, codexShellArgs, collectCodexTeamUsage } from './codex';
+import { AgyContext, AgyModel, AgyEvent, AgyDenied, agyAgentArgs, agyConfinedSettings, agyTranscriptPath, agyPromptArgs, agyRunEnv, agySlug, collectAgyImages, collectAgyUsage, deniedOf, describeDenied, parseAgyLine, removeAgyMcpConfig, writeAgyMcpConfig, writeAgySettings } from './agy';
+import { AGENT_DISABLED, CodexContext, CodexEvent, CodexTeamUsage, codexShellArgs, collectCodexTeamUsage, findCodexTeamRollouts } from './codex';
 import { clampEffort, Effort } from './roles';
+import { jsonLines, readMemberLog, saveMemberLog } from './memberLogs';
 import { killSession, LIMIT_SNIPPET, sessionPids } from './proc';
 
 /**
@@ -58,6 +59,42 @@ export interface AgentRunSpec {
   approveKeyTail?: string;
 }
 
+export interface QuotaHooks {
+  /** Block this plan (Google: its usage scope), inferring an unknown reset from fresh usage or one hour. */
+  exhausted(workerId: string, until: number | undefined, why: string): Promise<number>;
+  /** Why this worker's plan is blocked now, including its reset time. */
+  blocked(workerId: string): string | undefined;
+  /** Role-chain order, excluding tried, blocked and unavailable workers. */
+  next(role: string, exclude: string[]): Promise<{ worker: string; effort?: Effort; note: string } | undefined>;
+  /** Forced usage read of this provider alone; the fullest matching plan window. */
+  pressure(workerId: string): Promise<{ pct: number; label: string; resetsAt?: number } | undefined>;
+}
+
+/** Plan exhaustion, rather than a transient request/minute rate limit. Only trust relative resets. */
+export function quotaInfo(text: string, now = Date.now()): { until?: number } | undefined {
+  if (/per[ -]minute|\b[rt]pm\b/i.test(text) && !/usage[ _-]?limit|\b1308\b|subscription|\bplan\b|\d+\s*(?:hours?|hrs?|h\b)/i.test(text)) return undefined;
+  if (!/quota\s+(?:reached|exceeded|exhausted)|usage[ _-]?limit|hit your (?:usage )?limit|resource.?exhausted|\b1308\b|insufficient (?:balance|quota)|limit (?:reached|exceeded) for \d+ ?hour/i.test(text)) return undefined;
+  const duration = text.match(/\bin\s+((?:\d+(?:\.\d+)?\s*(?:hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\s*)+)/i)?.[1];
+  if (!duration) return {};
+  let ms = 0;
+  for (const part of duration.matchAll(/(\d+(?:\.\d+)?)\s*(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)/gi)) {
+    ms += Number(part[1]) * (part[2][0].toLowerCase() === 'h' ? 3_600_000 : part[2][0].toLowerCase() === 'm' ? 60_000 : 1000);
+  }
+  return { until: now + ms };
+}
+
+function resetTime(until: number): string {
+  return new Date(until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+}
+
+function pressureDescription(message: string): string {
+  return message.replace(/^(.*) at ([\d.]+)%$/, '$2% of $1');
+}
+
+function continueOnQuota(): boolean {
+  return vscode.workspace.getConfiguration('cppo').get<string>('agentTasks.onQuota', 'continue') === 'continue';
+}
+
 type Status = 'queued' | 'running' | 'done' | 'failed' | 'cancelled';
 
 interface Task {
@@ -75,6 +112,8 @@ interface Task {
   codexThreadId?: string;
   /** Checkpointed before removing rollouts, in case the host restarts during finish. */
   codexTeamUsage?: CodexTeamUsage;
+  /** Google home is needed to find member logs even without a live CLI context. */
+  agyHome?: string;
   /** Builds on this task's result (chained tasks). */
   after?: string;
   /** Commit of the task's included changes on top of `base` — what a chained task starts from. */
@@ -96,6 +135,12 @@ interface Task {
   lastAction?: string;
   report?: string;
   error?: string;
+  runnerError?: string;
+  quota?: { message: string; until?: number; at: number; proactive: boolean };
+  handedOffTo?: string;
+  handedOffFrom?: string;
+  tried?: string[];
+  handoffNote?: string;
   costUsd?: number;
   inTok?: number;
   outTok?: number;
@@ -136,10 +181,15 @@ interface Task {
   applied?: boolean;
   waiters: Array<() => void>;
   // ── Runtime-only (never in task.json) ─────────────────────────────────────
+  /** Live Codex rollout discovery is shared by successive transcript refreshes. */
+  codexMemberLogs?: { scanned: number; paths: Map<string, string> };
   /** The log tailer: open fd, byte offset, partial line, and its poll timer. */
   tail?: { fd: number; offset: number; buf: string; timer?: NodeJS.Timeout };
   wall?: NodeJS.Timeout;
   idle?: NodeJS.Timeout;
+  quotaWatch?: NodeJS.Timeout;
+  quotaChecking?: boolean;
+  handoffPending?: boolean;
   /** Stop Google's idle swarm monitor after a result, without cancelling the task. */
   googleResultStop?: NodeJS.Timeout;
   /** For a re-adopted run with no child handle: polls the session for liveness. */
@@ -316,14 +366,146 @@ const IDENTITY = {
 function continuation(pred: Task | undefined): string {
   if (!pred || pred.status === 'done') return '';
   return (
+    (pred.quota
+      ? ` The previous worker ${pred.worker} ${pred.quota.proactive ? `was stopped at ${pressureDescription(pred.quota.message)} so you could take over before its plan ran out` : "ran out of its plan's quota"}. ` +
+        'Its changes so far are in this copy and may be half-done; an edit may have been cut off. Check the state first (build/tests if you can run commands), then finish the task, reporting what you found and did.'
+      : '') +
     ` This continues task ${pred.id}, which ended before it finished (${pred.error ?? pred.status}); its changes are already ` +
     'in this copy.' +
     (pred.lastText ? ` Its last message:\n<previous_run>\n${pred.lastText.slice(0, 4000)}\n</previous_run>` : '')
   );
 }
 
+interface TranscriptMember {
+  id: string;
+  n: number;
+  name?: string;
+  model?: string;
+  parent?: string;
+  available?: boolean;
+  blocks: string[];
+  end?: string;
+}
+
+function transcriptMember(members: Map<string, TranscriptMember>, id: string): TranscriptMember {
+  let member = members.get(id);
+  if (!member) {
+    member = { id, n: members.size + 1, blocks: [] };
+    members.set(id, member);
+  }
+  return member;
+}
+
+/** Names and descriptions must stay on one Markdown line. */
+function memberLabel(m: TranscriptMember): string {
+  return (m.name ?? [m.model, m.id.slice(0, 8)].filter(Boolean).join(' · ')).replace(/[\r\n]+/g, ' ').slice(0, 160);
+}
+
+function memberMarker(m: TranscriptMember): string {
+  return `→ **Team member ${m.n}** · ${memberLabel(m)} — see below`;
+}
+
+function teamTranscript(members: Map<string, TranscriptMember>): string[] {
+  if (!members.size) return [];
+  return ['## Team', ...[...members.values()].flatMap((m) => {
+    const parent = m.parent ? members.get(m.parent) : undefined;
+    return [
+      `### Member ${m.n} · ${memberLabel(m)}${m.name && m.model ? ` · ${m.model}` : ''}${parent ? ` (started by member ${parent.n})` : ''}`,
+      ...(m.available ? m.blocks.length ? m.blocks : ['_No output yet._'] : ['_Member log is not available._']),
+      m.end ?? '',
+    ];
+  })];
+}
+
+interface ClaudeBlock {
+  type?: string; id?: string; text?: string; thinking?: string; name?: string;
+  input?: Record<string, unknown>; content?: unknown; is_error?: boolean;
+}
+
+interface ClaudeTranscriptEvent {
+  type?: string; subtype?: string; model?: string; permissionMode?: string; claude_code_version?: string;
+  parent_tool_use_id?: string | null; tool_use_id?: string; description?: string; subagent_type?: string;
+  message?: { model?: string; content?: ClaudeBlock[] | string };
+  result?: string; num_turns?: number; status?: string;
+  usage?: { total_tokens?: number; tool_uses?: number; duration_ms?: number };
+}
+
+/** Discover all Claude members before rendering, including starts whose metadata arrives later. */
+function claudeMembers(events: ClaudeTranscriptEvent[]): Map<string, TranscriptMember> {
+  const members = new Map<string, TranscriptMember>();
+  for (const ev of events) {
+    if ((ev.type === 'assistant' || ev.type === 'user') && ev.parent_tool_use_id) {
+      const m = transcriptMember(members, ev.parent_tool_use_id);
+      m.available = true;
+      m.model = ev.message?.model ?? m.model;
+    }
+    if (ev.type === 'assistant' && Array.isArray(ev.message?.content)) {
+      for (const c of ev.message.content) {
+        if (c.type !== 'tool_use' || !c.id || !/^(Agent|Task)$/.test(c.name ?? '')) continue;
+        const m = transcriptMember(members, c.id);
+        const input = c.input ?? {};
+        m.name = typeof input.description === 'string' ? input.description : typeof input.subagent_type === 'string' ? input.subagent_type : m.name;
+        m.model = typeof input.model === 'string' ? input.model : m.model;
+        m.parent = ev.parent_tool_use_id ?? undefined;
+      }
+    }
+    if (ev.type === 'system' && ev.tool_use_id && (ev.subtype === 'task_started' || ev.subtype === 'task_notification')) {
+      const m = transcriptMember(members, ev.tool_use_id);
+      m.name = ev.description ?? ev.subagent_type ?? m.name;
+      m.model = ev.model ?? m.model;
+      m.parent ??= ev.parent_tool_use_id ?? undefined;
+      if (ev.subtype === 'task_notification') {
+        const u = ev.usage;
+        m.end = `_${[
+          `Status: ${ev.status ?? '?'}`,
+          u?.total_tokens !== undefined ? `${u.total_tokens.toLocaleString('en-US')} tokens` : '',
+          u?.tool_uses !== undefined ? `${u.tool_uses} tool uses` : '',
+          u?.duration_ms !== undefined ? `${(u.duration_ms / 1000).toFixed(1)} s` : '',
+        ].filter(Boolean).join(' · ')}_`;
+      }
+    }
+  }
+  return members;
+}
+
+/** Claude's lead and members share the same block rendering. */
+function claudeTranscript(ev: ClaudeTranscriptEvent, members: Map<string, TranscriptMember>): string[] {
+  const out: string[] = [];
+  if (ev.type === 'system' && ev.subtype === 'init') {
+    out.push(`_Claude Code ${ev.claude_code_version ?? '?'} · ${ev.model ?? '?'} · ${ev.permissionMode ?? '?'} mode_`);
+  } else if (ev.type === 'assistant' && Array.isArray(ev.message?.content)) {
+    for (const c of ev.message.content) {
+      if (c.type === 'text' && c.text?.trim()) out.push(c.text.trim());
+      else if (c.type === 'thinking' && c.thinking?.trim()) out.push(details('Thinking', fence(clip(c.thinking.trim(), 4000))));
+      else if (c.type === 'tool_use') {
+        const m = c.id ? members.get(c.id) : undefined;
+        out.push(m ? memberMarker(m) : `**${c.name}**${toolHead(c.input ?? {})}`, toolBody(c.name ?? '', c.input ?? {}));
+      }
+    }
+  } else if (ev.type === 'user' && Array.isArray(ev.message?.content)) {
+    for (const c of ev.message.content) {
+      if (c.type === 'text' && ev.parent_tool_use_id && c.text?.trim()) {
+        out.push(details('Message', fence(clip(c.text, 3000))));
+      }
+      if (c.type !== 'tool_result') continue;
+      const text = typeof c.content === 'string'
+        ? c.content
+        : Array.isArray(c.content)
+          ? (c.content as ClaudeBlock[]).map((x) => (x.type === 'text' ? x.text ?? '' : `[${x.type}]`)).join('\n')
+          : '';
+      const lines = text.split('\n').length;
+      out.push(details(`${c.is_error ? 'Error' : 'Result'} · ${lines} line${lines === 1 ? '' : 's'}`, fence(clip(text, 3000))));
+    }
+  } else if (ev.type === 'user' && ev.parent_tool_use_id && typeof ev.message?.content === 'string') {
+    out.push(details('Message', fence(clip(ev.message.content, 3000))));
+  } else if (ev.type === 'result') {
+    out.push(`_Run ended: ${ev.subtype ?? '?'} after ${ev.num_turns ?? '?'} turns._`);
+  }
+  return out;
+}
+
 /** A Codex `exec --json` event as transcript blocks (completed items carry everything). */
-function codexTranscript(ev: CodexEvent): string[] {
+function codexTranscript(ev: CodexEvent, members = new Map<string, TranscriptMember>()): string[] {
   const it = ev.item;
   if (ev.type === 'thread.started') return ['_Codex run started._'];
   if (ev.type === 'turn.completed') {
@@ -331,7 +513,7 @@ function codexTranscript(ev: CodexEvent): string[] {
     return [`_Turn ended: ${(u.input_tokens ?? 0).toLocaleString('en-US')} in (${(u.cached_input_tokens ?? 0).toLocaleString('en-US')} cached) / ${((u.output_tokens ?? 0) + (u.reasoning_output_tokens ?? 0)).toLocaleString('en-US')} out tokens._`];
   }
   if (ev.type === 'turn.failed') return [`**Failed:** ${ev.error?.message ?? 'the run failed'}`];
-  if (ev.type !== 'item.completed' || !it) return [];
+  if (!it || (ev.type !== 'item.completed' && !(ev.type === 'item.started' && it.type === 'collab_tool_call'))) return [];
   switch (it.type) {
     case 'agent_message':
       return it.text?.trim() ? [it.text.trim()] : [];
@@ -356,6 +538,23 @@ function codexTranscript(ev: CodexEvent): string[] {
       ];
     case 'web_search':
       return [`**Web search** · ${it.query ?? ''}`];
+    case 'collab_tool_call': {
+      const receivers = (it.receiver_thread_ids ?? []).map((id) => members.get(id));
+      if (it.tool === 'wait') {
+        const states = Object.entries(it.agents_states ?? {}).map(([id, state]) => {
+          const m = members.get(id);
+          return `${m ? `member ${m.n}` : id.slice(0, 8)}: ${typeof state === 'string' ? state : state?.status ?? '?'}`;
+        });
+        return [`_Team wait: ${states.join(' · ') || it.status || 'waiting'}._`];
+      }
+      return [
+        ...(it.tool === 'spawn_agent' ? receivers.filter((m): m is TranscriptMember => !!m).map(memberMarker) : []),
+        it.tool !== 'spawn_agent' || !receivers.some(Boolean)
+          ? [`**Team ${it.tool ?? 'call'}**`, receivers.filter((m): m is TranscriptMember => !!m).map((m) => `member ${m.n}`).join(', '), it.status].filter(Boolean).join(' · ')
+          : '',
+        it.prompt ? details('Message', fence(clip(it.prompt, 3000))) : '',
+      ];
+    }
     case 'todo_list':
       return [(it.items ?? []).map((x) => `- [${x.completed ? 'x' : ' '}] ${x.text ?? ''}`).join('\n')];
     default:
@@ -364,7 +563,7 @@ function codexTranscript(ev: CodexEvent): string[] {
 }
 
 /** Google's stream-json log as tool calls, completed agent messages and the result. */
-function googleTranscript(ev: AgyEvent, text: Map<number, string>): string[] {
+function googleTranscript(ev: AgyEvent, text: Map<number, string>, members = new Map<string, TranscriptMember>()): string[] {
   if (ev.event === 'init') return [`_Google AI run started · ${ev.init?.model ?? '?'} · edit-only._`];
   const step = ev.step_update;
   if (ev.event === 'step_update' && step) {
@@ -373,9 +572,12 @@ function googleTranscript(ev: AgyEvent, text: Map<number, string>): string[] {
     text.set(index, message);
     if (step.step_type === 'agent_response') return step.state === 'DONE' && message.trim() ? [message.trim()] : [];
     if (step.state === 'DONE' && step.step_type === 'tool') {
+      const added = googleSwarmAdded(ev);
+      const member = added ? members.get(added.conversation_id) : undefined;
       return [
         `**${step.tool_name ?? step.tool_info?.name ?? 'tool'}**`,
         fence(clip(JSON.stringify(step.tool_info?.parameters ?? {}, null, 2), 2000), 'json'),
+        member ? memberMarker(member) : '',
         step.tool_info?.output ? details('Result', fence(clip(step.tool_info.output, 3000))) : '',
       ];
     }
@@ -388,6 +590,204 @@ function googleTranscript(ev: AgyEvent, text: Map<number, string>): string[] {
       ...(denied.length ? [`**Refused actions:** ${denied.map(describeDenied).join(', ')}`] : [])];
   }
   return [];
+}
+
+function googleSwarmAdded(ev: AgyEvent): { conversation_id: string; [key: string]: unknown } | undefined {
+  const step = ev.step_update;
+  if (step?.step_type !== 'tool' || (step.tool_name ?? step.tool_info?.name) !== 'swarm' || !step.tool_info?.output) return undefined;
+  try {
+    const output = JSON.parse(step.tool_info.output);
+    return output?.status === 'added' && typeof output.conversation_id === 'string' && output.conversation_id ? output : undefined;
+  } catch { return undefined; }
+}
+
+/** Swarm versions use both TitleCase and snake_case argument names. */
+function memberField(input: Record<string, unknown>, fields: string[]): string | undefined {
+  for (const field of fields) {
+    const value = Object.entries(input).find(([key]) => key.replace(/_/g, '').toLowerCase() === field)?.[1];
+    if (typeof value === 'string' && value.trim()) return value.trim();
+  }
+  return undefined;
+}
+
+interface GoogleMemberEvent {
+  type?: string; source?: string; content?: string; model?: string; thinking?: string;
+  tool_calls?: Array<{ name?: string; args?: Record<string, unknown> }>;
+}
+
+/** Google's full member logs carry complete planner responses rather than stream deltas. */
+function googleMemberTranscript(ev: GoogleMemberEvent, lead?: string): string[] {
+  if (ev.type === 'cppo_truncated') return [`_${ev.content}_`];
+  if (ev.type === 'SYSTEM_MESSAGE' || ev.source === 'USER') {
+    if (!ev.content) return [];
+    // Swarm messages arrive wrapped: "<SYSTEM_MESSAGE> [Message] … sender=<id> … content=<text> </SYSTEM_MESSAGE>".
+    const m = /\[Message\][^\n]*?\bsender=(\S+)[^\n]*?\bcontent=([\s\S]*?)\s*<\/SYSTEM_MESSAGE>/.exec(ev.content);
+    if (!m) return [details('Message', fence(clip(ev.content, 3000)))];
+    const from = m[1] === 'system' ? 'the swarm' : m[1] === lead ? 'the lead' : m[1].slice(0, 8);
+    const text = m[2].trim();
+    return [text.includes('\n') || text.length > 160 ? details(`Message from ${from}`, fence(clip(text, 3000))) : `_Message from ${from}: ${text.replace(/[*_`]/g, '')}_`];
+  }
+  if (ev.type === 'GENERIC') return ev.content ? [details('Result', fence(clip(ev.content, 3000)))] : [];
+  if (ev.type !== 'PLANNER_RESPONSE') return [];
+  const out: string[] = [];
+  if (ev.thinking?.trim()) out.push(details('Thinking', fence(clip(ev.thinking.trim(), 4000))));
+  if (ev.content?.trim()) out.push(ev.content.trim());
+  for (const call of ev.tool_calls ?? []) {
+    const args = call.args ?? {};
+    out.push(`**${call.name ?? 'tool'}**`);
+    const content = args.Content ?? args.content;
+    if (call.name === 'write_file' && typeof content === 'string') {
+      const rest = { ...args };
+      delete rest.Content;
+      delete rest.content;
+      if (Object.keys(rest).length) out.push(fence(clip(JSON.stringify(rest, null, 2), 2000), 'json'));
+      out.push(details(`Content · ${content.split('\n').length} lines`, fence(clip(content, 3000))));
+    } else out.push(fence(clip(JSON.stringify(args, null, 2), 2000), 'json'));
+  }
+  return out;
+}
+
+function googleMembers(t: Task, events: AgyEvent[]): Map<string, TranscriptMember> {
+  const members = new Map<string, TranscriptMember>();
+  for (const id of t.memberConversationIds ?? []) if (id !== t.conversationId) transcriptMember(members, id);
+  for (const ev of events) {
+    const added = googleSwarmAdded(ev);
+    if (!added || added.conversation_id === t.conversationId) continue;
+    const m = transcriptMember(members, added.conversation_id);
+    const args = ev.step_update?.tool_info?.parameters ?? {};
+    const names = ['name', 'membername', 'agentname'];
+    const descriptions = ['role', 'agentrole', 'description', 'assignment'];
+    m.name = memberField(added, names) ?? memberField(args, names) ?? memberField(added, descriptions) ?? memberField(args, descriptions) ?? m.name;
+    m.model = memberField(added, ['model', 'modelid']) ?? memberField(args, ['model', 'modelid']) ?? m.model;
+  }
+  for (const m of members.values()) {
+    const log = readMemberLog(t.dir, m.id, agyTranscriptPath(t.agyHome ?? t.google?.ctx.home, m.id));
+    m.available = log !== undefined;
+    for (const ev of jsonLines<GoogleMemberEvent>(log ?? '')) {
+      m.model = ev.model ?? m.model;
+      m.blocks.push(...googleMemberTranscript(ev, t.conversationId));
+    }
+  }
+  return members;
+}
+
+interface CodexRolloutEvent {
+  type?: string;
+  content?: string;
+  ordinal?: number;
+  payload?: {
+    type?: string; role?: string; name?: string; model?: string; id?: string;
+    agent_nickname?: string; agent_role?: string; agent_path?: string; subagent_history_start_ordinal?: number;
+    author?: string; recipient?: string;
+    content?: Array<{ type?: string; text?: string }>;
+    summary?: Array<{ text?: string }>;
+    arguments?: string | Record<string, unknown>; input?: string; output?: unknown;
+    action?: { type?: string; query?: string; queries?: string[]; url?: string };
+  };
+}
+
+function transcriptValue(value: unknown): string {
+  // Tool output is often a list of text parts: show their text, not the JSON around it.
+  if (Array.isArray(value) && value.every((c) => c && typeof c === 'object' && typeof (c as { type?: unknown }).type === 'string')) {
+    return value.map((c: { type: string; text?: unknown }) => (typeof c.text === 'string' ? c.text : `[${c.type}]`)).join('\n');
+  }
+  return typeof value === 'string' ? value : value === undefined ? '' : JSON.stringify(value, null, 2);
+}
+
+/** Member rollouts contain response items; event_msg duplicates their text and tool results. */
+function codexMemberTranscript(ev: CodexRolloutEvent): string[] {
+  if (ev.type === 'cppo_truncated') return [`_${ev.content}_`];
+  const p = ev.payload;
+  if (ev.type !== 'response_item' || !p) return [];
+  switch (p.type) {
+    case 'agent_message': {
+      // A message between agents, e.g. the lead's assignment; Codex may keep its text encrypted.
+      const parts = p.content ?? [];
+      const text = parts.filter((c) => c.type === 'input_text' || c.type === 'output_text').map((c) => c.text ?? '').join('\n').trim();
+      const from = p.author === '/root' ? 'the lead' : p.author ?? 'another agent';
+      // Encrypted: only Codex's envelope ("Message Type: NEW_TASK, Task name: …") is readable.
+      if (parts.some((c) => c.type === 'encrypted_content')) {
+        const kind = /Message Type: NEW_TASK/.test(text) ? 'Task' : 'Message';
+        const job = /Task name: (\S+)/.exec(text)?.[1]?.split('/').pop();
+        return [`_${kind} from ${from}${job ? ` (${job})` : ''}; Codex keeps its text encrypted in its log._`];
+      }
+      return text ? [details(`Message from ${from}`, fence(clip(text, 3000)))] : [];
+    }
+    case 'message': {
+      if (p.role !== 'assistant' && p.role !== 'user') return [];
+      const text = (p.content ?? []).filter((c) => c.type === 'output_text' || c.type === 'input_text').map((c) => c.text ?? '').join('\n').trim();
+      // Codex's own setup messages (environment, AGENTS.md) aren't the member's assignment.
+      if (!text || (p.role === 'user' && /^(<environment_context>|<user_instructions>|# AGENTS\.md)/.test(text))) return [];
+      return p.role === 'user' ? [details('Message', fence(clip(text, 3000)))] : [text];
+    }
+    case 'reasoning': {
+      const text = (p.summary ?? []).map((c) => c.text ?? '').join('\n').trim();
+      return text ? [details('Thinking', fence(clip(text, 4000)))] : [];
+    }
+    case 'function_call': {
+      let args = p.arguments;
+      if (typeof args === 'string') {
+        try { args = JSON.parse(args); } catch { /* show raw arguments */ }
+      }
+      const command = args && typeof args === 'object' ? args.cmd ?? args.command : undefined;
+      return [`**${p.name ?? 'tool'}**`, typeof command === 'string' ? fence(clip(command, 3000), 'sh') : fence(clip(transcriptValue(args), 2000), 'json')];
+    }
+    case 'function_call_output':
+    case 'custom_tool_call_output':
+      return [details('Result', fence(clip(transcriptValue(p.output), 3000)))];
+    case 'custom_tool_call':
+      return [`**${p.name ?? 'tool'}**`, fence(clip(p.input ?? '', 3000), p.name?.endsWith('apply_patch') ? 'diff' : '')];
+    case 'web_search_call':
+      return ['**Web search**', p.action ? fence(clip(JSON.stringify(p.action, null, 2), 2000), 'json') : ''];
+    default:
+      return [];
+  }
+}
+
+/** Cache directory scans, but read the discovered live files afresh on every refresh. */
+function codexMembers(t: Task, events: CodexEvent[]): Map<string, TranscriptMember> {
+  const members = new Map<string, TranscriptMember>();
+  if (!t.team) return members;
+  for (const ev of events) {
+    const it = ev.item;
+    if (it?.type !== 'collab_tool_call') continue;
+    for (const id of [...(it.receiver_thread_ids ?? []), ...Object.keys(it.agents_states ?? {})]) {
+      if (id === t.codexThreadId) continue;
+      const m = transcriptMember(members, id);
+      if (it.tool === 'spawn_agent' && it.prompt?.trim()) m.name ??= it.prompt.trim().split('\n')[0].slice(0, 120);
+    }
+  }
+  const now = Date.now();
+  if (t.codexHome && t.codexThreadId && (!t.codexMemberLogs || (t.status === 'running' && now - t.codexMemberLogs.scanned >= 10_000))) {
+    const paths = t.codexMemberLogs?.paths ?? new Map<string, string>();
+    for (const found of findCodexTeamRollouts(t.codexHome, t.codexThreadId, t.started)) {
+      if (found.id !== t.codexThreadId) paths.set(found.id, found.file);
+    }
+    t.codexMemberLogs = { scanned: now, paths };
+  }
+  for (const id of t.codexMemberLogs?.paths.keys() ?? []) transcriptMember(members, id);
+  try {
+    for (const name of fs.readdirSync(path.join(t.dir, 'members')).sort()) {
+      if (/^[\w-]+\.jsonl$/.test(name)) transcriptMember(members, name.slice(0, -6));
+    }
+  } catch { /* no saved members yet */ }
+  for (const m of members.values()) {
+    const log = readMemberLog(t.dir, m.id, t.codexMemberLogs?.paths.get(m.id));
+    m.available = log !== undefined;
+    // A sub-agent's rollout starts with the history it inherited from the lead: skip to its own.
+    let start = 0;
+    for (const ev of jsonLines<CodexRolloutEvent>(log ?? '')) {
+      if (ev.type === 'session_meta' && ev.payload?.id === m.id) {
+        const job = ev.payload.agent_path?.split('/').pop();
+        m.name = [ev.payload.agent_nickname ?? ev.payload.agent_role, job].filter(Boolean).join(' · ') || m.name;
+        start = typeof ev.payload.subagent_history_start_ordinal === 'number' ? ev.payload.subagent_history_start_ordinal : 0;
+      }
+      if (ev.type === 'turn_context' || ev.type === 'session_meta') m.model = ev.payload?.model ?? m.model;
+      if (typeof ev.ordinal === 'number' && ev.ordinal < start) continue;
+      m.blocks.push(...codexMemberTranscript(ev));
+    }
+  }
+  return members;
 }
 
 /** A tool call's one-line heading in a transcript: what it acts on. */
@@ -441,18 +841,20 @@ export class AgentTasks implements vscode.Disposable {
     /** The workers server for runs (restricted token), when it is up. */
     private readonly access?: () => { url: string; token: string } | undefined,
     /** Called when a task ends: worker, input and output tokens (for the usage book). */
-    private readonly onTaskDone?: (worker: string, inTok: number, outTok: number) => void
+    private readonly onTaskDone?: (worker: string, inTok: number, outTok: number) => void,
+    private readonly quota?: QuotaHooks
   ) {
     this.restore();
-    void this.reconcileRestored().catch((err) => log(`agent tasks: restoring after a restart failed — ${(err as Error).message}`));
+    void Promise.resolve().then(() => this.reconcileRestored()).catch((err) => log(`agent tasks: restoring after a restart failed — ${(err as Error).message}`));
     this.prune();
   }
 
   view(id: string): TaskView | undefined {
-    const t = this.tasks.get(id);
+    const original = this.tasks.get(id);
+    const t = original && this.latest(original);
     if (!t) return undefined;
     return {
-      id: t.id, worker: t.worker, status: t.status,
+      id, worker: t.worker, status: t.handoffPending ? 'running' : t.status,
       minutes: Math.round(((t.ended ?? Date.now()) - t.started) / 60_000),
       turns: t.turns, lastAction: t.lastAction, files: t.files?.length ?? 0, applied: Boolean(t.applied),
     };
@@ -460,6 +862,37 @@ export class AgentTasks implements vscode.Disposable {
 
   private root(): string {
     return path.join(workingRoot(), 'agent-tasks');
+  }
+
+  private handoffLine(t: Task): Task[] {
+    const line = [t];
+    const seen = new Set([t.id]);
+    while (t.handedOffTo) {
+      const next = this.tasks.get(t.handedOffTo);
+      if (!next || seen.has(next.id)) break;
+      line.push(next);
+      seen.add(next.id);
+      t = next;
+    }
+    return line;
+  }
+
+  private latest(t: Task): Task {
+    const line = this.handoffLine(t);
+    return line[line.length - 1];
+  }
+
+  private handoffLabel(t: Task): string {
+    return (t.handedOffTo ? ` → handed off to ${t.handedOffTo}` : '') +
+      (t.handedOffFrom ? ` ← from ${t.handedOffFrom} (quota)` : '') +
+      (t.handoffNote ? ` · ${t.handoffNote}` : '');
+  }
+
+  private quotaDescription(t: Task): string {
+    if (t.quota?.proactive) return `reached ${pressureDescription(t.quota.message)} quota`;
+    const provider = this.quota?.blocked(t.worker)?.split(' quota used up')[0] ??
+      (t.runner === 'google' ? 'Google AI' : t.runner === 'codex' ? 'Codex' : t.worker.split('/')[0]);
+    return `ran out of ${provider} quota`;
   }
 
   // ── Durable state: task.json ─────────────────────────────────────────────────
@@ -474,11 +907,13 @@ export class AgentTasks implements vscode.Disposable {
       status: t.status, repo: t.repo, base: t.base, worktree: t.worktree, started: t.started, ended: t.ended,
       minutes: t.minutes, maxTurns: t.maxTurns, role: t.role, effort: t.effort, runner: t.runner, model: t.model,
       pid: t.pid, supervisor: t.supervisor, links: t.links, snapshotNote: t.snapshotNote, error: t.error,
+      runnerError: t.runnerError, quota: t.quota, handedOffTo: t.handedOffTo, handedOffFrom: t.handedOffFrom,
+      tried: t.tried, handoffNote: t.handoffNote,
       cancelling: t.cancelling, applied: t.applied, report: t.report, files: t.files, stat: t.stat,
       sideEffects: t.sideEffects, patchFile: t.patchFile, costUsd: t.costUsd, inTok: t.inTok, outTok: t.outTok,
       turns: t.turns, toolUses: t.toolUses, lastText: t.lastText, lastAction: t.lastAction,
       denied: t.denied, conversationId: t.conversationId, continuations: t.continuations,
-      memberConversationIds: t.memberConversationIds,
+      memberConversationIds: t.memberConversationIds, agyHome: t.agyHome ?? t.google?.ctx.home,
       refusedActions: t.refusedActions, outsideWrites: t.outsideWrites,
       google: t.google,
       written: [...t.written],
@@ -557,6 +992,13 @@ export class AgentTasks implements vscode.Disposable {
         lastAction: typeof j.lastAction === 'string' ? j.lastAction : undefined,
         report: typeof j.report === 'string' ? j.report : undefined,
         error: typeof j.error === 'string' ? j.error : undefined,
+        runnerError: typeof j.runnerError === 'string' ? j.runnerError : undefined,
+        quota: j.quota && typeof j.quota === 'object' && typeof (j.quota as Task['quota'])?.message === 'string' &&
+          typeof (j.quota as Task['quota'])?.at === 'number' ? j.quota as Task['quota'] : undefined,
+        handedOffTo: typeof j.handedOffTo === 'string' ? j.handedOffTo : undefined,
+        handedOffFrom: typeof j.handedOffFrom === 'string' ? j.handedOffFrom : undefined,
+        tried: Array.isArray(j.tried) ? j.tried.filter((x): x is string => typeof x === 'string') : undefined,
+        handoffNote: typeof j.handoffNote === 'string' ? j.handoffNote : undefined,
         costUsd: typeof j.costUsd === 'number' ? j.costUsd : undefined,
         inTok: typeof j.inTok === 'number' ? j.inTok : undefined,
         outTok: typeof j.outTok === 'number' ? j.outTok : undefined,
@@ -577,6 +1019,7 @@ export class AgentTasks implements vscode.Disposable {
         google: j.google && typeof j.google === 'object' && (j.google as { ctx?: AgyContext }).ctx
           ? j.google as Task['google']
           : undefined,
+        agyHome: typeof j.agyHome === 'string' ? j.agyHome : undefined,
         conversationId: typeof j.conversationId === 'string' ? j.conversationId : undefined,
         memberConversationIds: Array.isArray(j.memberConversationIds) ? j.memberConversationIds.filter((x): x is string => typeof x === 'string') : undefined,
         denied: Array.isArray(j.denied) ? (j.denied as AgyDenied[]) : undefined,
@@ -603,6 +1046,8 @@ export class AgentTasks implements vscode.Disposable {
    */
   private async reconcileRestored(): Promise<void> {
     for (const t of [...this.tasks.values()]) {
+      // Task state survives a host restart; restore its still-live plan block as well.
+      if (t.quota?.until && t.quota.until > Date.now()) await this.quota?.exhausted(t.worker, t.quota.until, t.quota.message);
       if (t.status === 'done' || t.status === 'failed' || t.status === 'cancelled') {
         if (t.patchFile && !fs.existsSync(t.patchFile)) {
           t.patchFile = undefined;
@@ -649,6 +1094,8 @@ export class AgentTasks implements vscode.Disposable {
         if (!(t.runner === 'google' && t.team && t.googleResult)) this.armWatchers(t, t.started + t.minutes * 60_000 - Date.now());
         this.watch(t);
         this.stopGoogleAfterResult(t);
+        // The old host may have exited between saving a proactive stop and killing its runner.
+        if (t.quota?.proactive) this.kill(t);
       } else {
         log(`agent task ${t.id}: re-attached after a restart — it finished while the window was away`);
         void this.endRun(t, null);
@@ -743,7 +1190,7 @@ export class AgentTasks implements vscode.Disposable {
     const active = all.filter((t) => t.status === 'running' || t.status === 'queued').length;
     const lines = all.slice(0, max).map((t) => {
       const name = `[${md(t.worker.split('/').pop() ?? t.worker)}](command:cppo.showAgentTaskTranscript?${encodeURIComponent(JSON.stringify([t.id]))} "Open its transcript")`;
-      const what = md(t.task.length > 70 ? `${t.task.slice(0, 70)}…` : t.task);
+      const what = md(t.task.length > 70 ? `${t.task.slice(0, 70)}…` : t.task) + md(this.handoffLabel(t));
       const secs = Math.round(((t.ended ?? Date.now()) - t.started) / 1000);
       const time = secs < 120 ? `${secs} s` : `${Math.round(secs / 60)} min`;
       switch (t.status) {
@@ -764,10 +1211,10 @@ export class AgentTasks implements vscode.Disposable {
   }
 
   /** This window's tasks, newest first (the transcript pickers). */
-  list(): Array<{ id: string; worker: string; status: Status; task: string; started: number; files: number; applied: boolean }> {
+  list(): Array<{ id: string; worker: string; status: Status; task: string; started: number; files: number; applied: boolean; team: boolean }> {
     return [...this.tasks.values()]
       .sort((a, b) => b.started - a.started)
-      .map((t) => ({ id: t.id, worker: t.worker, status: t.status, task: t.task, started: t.started, files: t.files?.length ?? 0, applied: Boolean(t.applied) }));
+      .map((t) => ({ id: t.id, worker: t.worker, status: t.status, task: t.task, started: t.started, files: t.files?.length ?? 0, applied: Boolean(t.applied), team: Boolean(t.team) }));
   }
 
   /**
@@ -788,7 +1235,7 @@ export class AgentTasks implements vscode.Disposable {
         const ago = Math.max(0, Math.round((Date.now() - t.started) / 60_000));
         const ended = t.status !== 'running' && t.status !== 'queued';
         const applied = ended && t.files?.length ? (t.applied ? ' · applied' : ' · not applied') : '';
-        return `${t.id} · ${t.worker}${t.team ? ' · team' : ''} · ${t.status} · started ${ago} min ago · ${t.turns} ${steps} · ${t.files?.length ?? 0} files${applied} — "${t.task.slice(0, 80).replace(/\s+/g, ' ')}"`;
+        return `${t.id} · ${t.worker}${t.team ? ' · team' : ''} · ${t.status}${this.handoffLabel(t)} · started ${ago} min ago · ${t.turns} ${steps} · ${t.files?.length ?? 0} files${applied} — "${t.task.slice(0, 80).replace(/\s+/g, ' ')}"`;
       });
     if (!rows.length) return filter ? `No ${filter} tasks in this window.` : 'No tasks in this window yet — start_task begins one.';
     return rows.join('\n') + '\n(running: call wait_task; finished and not applied: review with wait_task, then apply_task_changes)';
@@ -822,50 +1269,35 @@ export class AgentTasks implements vscode.Disposable {
     } catch {
       out.push(t.status === 'queued' ? '_Not started yet._' : '_No log._');
     }
-    type Block = { type?: string; text?: string; thinking?: string; name?: string; input?: Record<string, unknown>; content?: unknown; is_error?: boolean };
     const other: string[] = [];
+    const events = jsonLines<ClaudeTranscriptEvent>(log);
+    const members = t.runner === 'google' ? googleMembers(t, events as unknown as AgyEvent[])
+      : t.runner === 'codex' ? codexMembers(t, events as CodexEvent[])
+        : claudeMembers(events);
     const googleText = new Map<number, string>();
+    const completedItems = new Set((events as CodexEvent[]).filter((ev) => ev.type === 'item.completed').map((ev) => ev.item?.id));
     for (const line of log.split('\n')) {
       if (!line.trim()) continue;
-      let ev: { type?: string; subtype?: string; model?: string; permissionMode?: string; claude_code_version?: string; message?: { content?: Block[] | string }; result?: string; num_turns?: number };
+      let ev: ClaudeTranscriptEvent;
       try {
         ev = JSON.parse(line);
+        if (!ev || typeof ev !== 'object' || Array.isArray(ev)) continue;
       } catch {
         other.push(line);
         continue;
       }
       if (t.runner === 'google') {
-        out.push(...googleTranscript(ev as unknown as AgyEvent, googleText));
-        continue;
-      }
-      if (t.runner === 'codex') {
-        out.push(...codexTranscript(ev as CodexEvent));
-        continue;
-      }
-      if (ev.type === 'system' && ev.subtype === 'init') {
-        out.push(`_Claude Code ${ev.claude_code_version ?? '?'} · ${ev.model ?? '?'} · ${ev.permissionMode ?? '?'} mode_`);
-      } else if (ev.type === 'assistant' && Array.isArray(ev.message?.content)) {
-        for (const c of ev.message!.content as Block[]) {
-          if (c.type === 'text' && c.text?.trim()) out.push(c.text.trim());
-          else if (c.type === 'thinking' && c.thinking?.trim()) out.push(details('Thinking', fence(clip(c.thinking.trim(), 4000))));
-          else if (c.type === 'tool_use') out.push(`**${c.name}**${toolHead(c.input ?? {})}`, toolBody(c.name ?? '', c.input ?? {}));
-        }
-      } else if (ev.type === 'user' && Array.isArray(ev.message?.content)) {
-        for (const c of ev.message!.content as Block[]) {
-          if (c.type !== 'tool_result') continue;
-          const text = typeof c.content === 'string'
-            ? c.content
-            : Array.isArray(c.content)
-              ? (c.content as Block[]).map((x) => (x.type === 'text' ? x.text ?? '' : `[${x.type}]`)).join('\n')
-              : '';
-          const lines = text.split('\n').length;
-          out.push(details(`${c.is_error ? 'Error' : 'Result'} · ${lines} line${lines === 1 ? '' : 's'}`, fence(clip(text, 3000))));
-        }
-      } else if (ev.type === 'result') {
-        out.push(`_Run ended: ${ev.subtype ?? '?'} after ${ev.num_turns ?? '?'} turns._`);
+        out.push(...googleTranscript(ev as unknown as AgyEvent, googleText, members));
+      } else if (t.runner === 'codex') {
+        const codex = ev as CodexEvent;
+        if (codex.type !== 'item.started' || (codex.item?.id && !completedItems.has(codex.item.id))) out.push(...codexTranscript(codex, members));
+      } else {
+        const member = ev.parent_tool_use_id && (ev.type === 'assistant' || ev.type === 'user') ? members.get(ev.parent_tool_use_id) : undefined;
+        (member?.blocks ?? out).push(...claudeTranscript(ev, members));
       }
     }
     if (other.length) out.push(details('Other output', fence(clip(other.join('\n'), 3000))));
+    out.push(...teamTranscript(members));
     if (t.report) out.push('## Report', t.report.trim());
     if (t.stat) out.push('## Changes', fence(t.stat), t.patchFile ? `Patch: \`${t.patchFile}\`` : '');
     if (t.sideEffects?.length) out.push(`_Left out as side effects of commands: ${t.sideEffects.slice(0, 20).join(', ')}${t.sideEffects.length > 20 ? ', …' : ''}_`);
@@ -1060,9 +1492,9 @@ export class AgentTasks implements vscode.Disposable {
   async start(
     worker: string,
     task: string,
-    opts: { context?: string; after?: string; include?: string[]; minutes?: number; maxTurns?: number; role?: string; effort?: Effort; team?: boolean } = {}
+    opts: { context?: string; after?: string; include?: string[]; minutes?: number; maxTurns?: number; role?: string; effort?: Effort; team?: boolean; consented?: boolean; tried?: string[]; handedOffFrom?: string; handoffNote?: string } = {}
   ): Promise<{ id: string; queued: boolean; note?: string }> {
-    if (opts.team) {
+    if (opts.team && !opts.consented) {
       const config = vscode.workspace.getConfiguration('cppo');
       const mode = config.get<string>('agentTasks.teamMode', 'ask');
       if (mode === 'off') throw new Error('Team mode is off (setting cppo.agentTasks.teamMode) — start the task without team, or ask the user to allow it.');
@@ -1084,6 +1516,7 @@ export class AgentTasks implements vscode.Disposable {
     if (after) {
       pred = this.tasks.get(after);
       if (!pred) throw new Error(this.unknownId(after));
+      if (opts.handedOffFrom && pred.cancelling) throw new Error(`Task ${after}'s quota hand-off was cancelled by the lead.`);
       if ((pred.status === 'failed' || pred.status === 'cancelled') && !pred.result) throw new Error(`Task ${after} ${pred.status} before it changed anything — nothing to build on.`);
     }
     const id = `t${Date.now().toString(36)}${crypto.randomBytes(2).toString('hex')}`;
@@ -1095,6 +1528,7 @@ export class AgentTasks implements vscode.Disposable {
       started: Date.now(), turns: 0, toolUses: 0, written: new Set(), waiters: [],
       minutes: bound(opts.minutes, TASK_LIMITS.minutes), maxTurns: bound(opts.maxTurns, TASK_LIMITS.turns),
       role: opts.role, effort: opts.effort, team: opts.team === true,
+      tried: opts.tried ?? [worker], handedOffFrom: opts.handedOffFrom, handoffNote: opts.handoffNote,
     };
     const notes: string[] = [];
     const refused: string[] = [];
@@ -1122,13 +1556,32 @@ export class AgentTasks implements vscode.Disposable {
     }
     this.tasks.set(id, t);
     this.save(t);
+    if (opts.handedOffFrom && pred?.id === opts.handedOffFrom) {
+      pred.handedOffTo = id;
+      this.save(pred);
+    }
     log(`agent task ${id}: queued on ${worker}${after ? ` after ${after}` : ''}`);
     await this.promote();
+    if (t.handoffNote) notes.push(t.handoffNote);
     return { id, queued: t.status === 'queued', note: notes.length ? notes.join(' ') : undefined };
   }
 
   /** Starts queued tasks whose predecessor is done, while slots are free; fails those whose predecessor didn't finish. */
-  private async promote(): Promise<void> {
+  private promotion?: Promise<void>;
+  private promoteAgain = false;
+
+  private promote(): Promise<void> {
+    this.promoteAgain = true;
+    if (!this.promotion) this.promotion = (async () => {
+      do {
+        this.promoteAgain = false;
+        await this.promoteQueued();
+      } while (this.promoteAgain);
+    })().finally(() => { this.promotion = undefined; });
+    return this.promotion;
+  }
+
+  private async promoteQueued(): Promise<void> {
     for (const t of [...this.tasks.values()].filter((x) => x.status === 'queued').sort((a, b) => a.started - b.started)) {
       const pred = t.after ? this.tasks.get(t.after) : undefined;
       // A predecessor stopped at a limit still has its changes (result): build on them.
@@ -1144,6 +1597,21 @@ export class AgentTasks implements vscode.Disposable {
       if ([...this.tasks.values()].filter((x) => x.status === 'running').length >= maxRunningTasks()) return;
       if (pred) t.base = pred.result ?? pred.base;
       try {
+        let blocked = this.quota?.blocked(t.worker);
+        while (blocked) {
+          const previous = t.worker;
+          const tried = [...new Set([...(t.tried ?? []), previous])];
+          const next = continueOnQuota() ? await this.quota?.next(t.role ?? 'implement', tried) : undefined;
+          if (t.status !== 'queued') break; // cancelled while selecting a replacement
+          if (!next) throw new Error(`${previous}: ${blocked}${continueOnQuota() ? '; no other worker with usage left could take over' : ''}`);
+          t.worker = next.worker;
+          t.effort = next.effort;
+          t.tried = [...tried, next.worker];
+          t.handoffNote = `Started on ${next.worker}: ${previous}'s plan is used up — ${blocked}`;
+          this.save(t);
+          blocked = this.quota?.blocked(t.worker);
+        }
+        if (t.status !== 'queued') continue;
         await this.launch(t);
       } catch (err) {
         if (t.google?.mcp) removeAgyMcpConfig(t.worktree, t.google.mcpOriginal);
@@ -1188,6 +1656,7 @@ export class AgentTasks implements vscode.Disposable {
     let access = this.access?.();
     if (t.runner === 'google') {
       const mcp = writeAgyMcpConfig(t.worktree, t.dir, path.join(__dirname, 'agyFiles.js'), access);
+      t.agyHome = spec.google!.ctx.home;
       t.google = { ctx: spec.google!.ctx, mcp: mcp.created || Boolean(mcp.original), mcpOriginal: mcp.original, servers: mcp.servers };
       this.save(t);
       if (!mcp.servers.includes(CONSULT_SERVER)) access = undefined;
@@ -1303,8 +1772,40 @@ export class AgentTasks implements vscode.Disposable {
     }, 60_000);
   }
 
+  private armQuotaWatch(t: Task): void {
+    if (!this.quota || t.quotaWatch || this.replaying || t.status !== 'running') return;
+    const check = async () => {
+      if (t.status !== 'running' || t.ending || t.cancelling || t.quota || (t.runner === 'google' && t.googleResult)) return;
+      const threshold = vscode.workspace.getConfiguration('cppo').get<number>('agentTasks.handoffAtPct', 97);
+      if (!continueOnQuota() || threshold >= 100 || this.replaying || t.quotaChecking) return;
+      t.quotaChecking = true;
+      try {
+        const pressure = await this.quota!.pressure(t.worker);
+        if (!t.quotaWatch || t.status !== 'running' || t.ending || t.cancelling || t.quota ||
+            (t.runner === 'google' && t.googleResult) || !continueOnQuota() || !pressure) return;
+        const limit = vscode.workspace.getConfiguration('cppo').get<number>('agentTasks.handoffAtPct', 97);
+        if (limit >= 100 || pressure.pct < limit) return;
+        t.quota = { message: `${pressure.label} at ${pressure.pct}%`, until: pressure.resetsAt, at: Date.now(), proactive: true };
+        t.error = `stopped at ${pressure.pct}% of ${pressure.label} so another worker can take over`;
+        this.save(t);
+        this.kill(t);
+      } catch (err) {
+        log(`agent task ${t.id}: reading quota pressure failed — ${(err as Error).message}`);
+      } finally {
+        t.quotaChecking = false;
+      }
+    };
+    const tick = () => {
+      // Keep the timer set while the async read runs, so stopWatchers also invalidates its result.
+      t.quotaWatch = setTimeout(tick, 10 * 60_000);
+      void check();
+    };
+    t.quotaWatch = setTimeout(tick, Math.max(0, t.started + 10 * 60_000 - Date.now()));
+  }
+
   /** The log tailer (500 ms) and, for a run this host didn't spawn, the liveness poll (1 s). */
   private watch(t: Task): void {
+    this.armQuotaWatch(t);
     if (!t.tail) return;
     t.tail.timer ??= setInterval(() => this.pump(t), 500);
     if (!t.child && t.pid) {
@@ -1357,6 +1858,8 @@ export class AgentTasks implements vscode.Disposable {
   }
 
   private stopWatchers(t: Task): void {
+    if (t.quotaWatch) clearTimeout(t.quotaWatch);
+    t.quotaWatch = undefined;
     if (t.googleResultStop) clearTimeout(t.googleResultStop);
     t.googleResultStop = undefined;
     if (t.wall) clearTimeout(t.wall);
@@ -1630,7 +2133,11 @@ export class AgentTasks implements vscode.Disposable {
       t.outTok = result.usage ? (result.usage.output_tokens ?? 0) + (result.usage.thinking_tokens ?? 0) : undefined;
       t.denied = deniedOf(ev);
       t.refusedActions = [...(t.refusedActions ?? []), ...t.denied];
-      if (result.status !== 'SUCCESS' && !t.error) t.error = `Google AI run failed: ${result.status ?? 'unknown status'}`;
+      if (result.status !== 'SUCCESS') {
+        const error = (result as typeof result & { error?: unknown }).error;
+        t.runnerError = typeof error === 'string' ? error : undefined;
+        t.error ??= `Google AI run failed: ${t.runnerError || result.status || 'unknown status'}`;
+      }
       this.stopGoogleAfterResult(t);
     }
   }
@@ -1676,9 +2183,12 @@ export class AgentTasks implements vscode.Disposable {
       t.inTok = (t.inTok ?? 0) + (ev.usage?.input_tokens ?? 0);
       t.outTok = (t.outTok ?? 0) + (ev.usage?.output_tokens ?? 0) + (ev.usage?.reasoning_output_tokens ?? 0);
       t.report = t.lastText;
-    } else if (ev.type === 'turn.failed' && !t.error) {
+    } else if (ev.type === 'turn.failed') {
       // `error` events are often retries ("Reconnecting... 2/5"); a failed turn is final.
-      t.error = ev.error?.message ?? 'the run failed';
+      t.runnerError = ev.error?.message ?? t.runnerError;
+      t.error ??= t.runnerError ?? 'the run failed';
+    } else if (ev.type === 'error') {
+      t.runnerError = ev.message ?? ev.error?.message ?? t.runnerError;
     }
   }
 
@@ -1726,7 +2236,10 @@ export class AgentTasks implements vscode.Disposable {
       t.inTok = models?.length ? models.reduce((n, m) => n + (m.inputTokens ?? 0), 0) : ev.usage?.input_tokens;
       t.outTok = models?.length ? models.reduce((n, m) => n + (m.outputTokens ?? 0), 0) : ev.usage?.output_tokens;
       if (ev.subtype === 'error_max_turns' && !t.error) t.error = `stopped at its ${t.maxTurns}-turn limit`;
-      if (ev.is_error && !t.error) t.error = 'the run ended with an error';
+      if (ev.is_error) {
+        t.runnerError = ev.result;
+        t.error ??= `the run ended with an error${t.runnerError ? `: ${t.runnerError}` : ''}`;
+      }
     }
   }
 
@@ -1736,7 +2249,12 @@ export class AgentTasks implements vscode.Disposable {
       const members = [...new Set(t.memberConversationIds ?? [])].filter((id) => id !== t.conversationId);
       t.memberConversationIds = members;
       t.teamMembers = members.length;
-      for (const usage of await Promise.all(members.map((id) => collectAgyUsage(t.google?.ctx.home, id)))) {
+      const home = t.agyHome ?? t.google?.ctx.home;
+      for (const id of members) {
+        const file = agyTranscriptPath(home, id);
+        if (file) saveMemberLog(t.dir, id, file);
+      }
+      for (const usage of await Promise.all(members.map((id) => collectAgyUsage(home, id)))) {
         if (!usage) continue;
         t.inTok = (t.inTok ?? 0) + (usage.input_tokens ?? 0);
         t.outTok = (t.outTok ?? 0) + (usage.output_tokens ?? 0) + (usage.thinking_tokens ?? 0);
@@ -1745,7 +2263,7 @@ export class AgentTasks implements vscode.Disposable {
       await collectCodexTeamUsage(t.codexHome, t.codexThreadId, t.started, (usage) => {
         t.codexTeamUsage ??= usage;
         this.save(t);
-      });
+      }, t.dir);
       const usage = t.codexTeamUsage!;
       t.inTok = (t.inTok ?? 0) + usage.inTok;
       t.outTok = (t.outTok ?? 0) + usage.outTok;
@@ -1841,9 +2359,15 @@ export class AgentTasks implements vscode.Disposable {
     // With no exit code of our own (this host re-adopted the run), the log decides:
     // the runner's own terminal event, or at least a report, counts as success.
     if (code === null && !t.error && !t.report && !t.sawResult) t.error = 'the run ended without reporting';
+    if (!t.sawResult && t.runnerError && quotaInfo(t.runnerError)) t.error ??= t.runnerError;
     if (t.status === 'running') {
       const ok = !t.error && (code === 0 || Boolean(t.report) || ((code === null || (t.runner === 'google' && t.team)) && t.sawResult));
       t.status = t.cancelling ? 'cancelled' : ok ? 'done' : 'failed';
+    }
+    if (t.status !== 'done' && !t.cancelling && !t.quota) {
+      const message = t.runnerError ?? t.error ?? '';
+      const info = quotaInfo(message);
+      if (info) t.quota = { message, until: info.until, at: Date.now(), proactive: false };
     }
     if (t.team) {
       t.report = `${t.report ?? ''}\n\nTeam mode: ${t.teamMembers !== undefined ? `${t.teamMembers} agents besides the lead (their tokens are included).` : 'subagents/workflows (their tokens are included).'}`;
@@ -1853,9 +2377,54 @@ export class AgentTasks implements vscode.Disposable {
     log(`agent task ${t.id}: ${t.status}${t.error && t.status !== 'done' ? ` (${t.error})` : ''} in ${Math.round((t.ended - t.started) / 1000)} s, ${t.turns} ${t.runner === 'codex' || t.runner === 'google' ? 'steps' : 'turns'}, ${t.files?.length ?? 0} files changed`);
     this.save(t);
     this.onTaskDone?.(t.worker, t.inTok ?? 0, t.outTok ?? 0);
+    t.handoffPending = Boolean(t.quota && !t.cancelling && continueOnQuota());
+    try {
+      await this.handoff(t);
+    } catch (err) {
+      t.report = `${t.report ?? ''}\n\nQuota hand-off failed: ${(err as Error).message}`;
+      log(`agent task ${t.id}: quota hand-off failed — ${(err as Error).message}`);
+      this.save(t);
+    } finally {
+      t.handoffPending = false;
+    }
     this.render();
     for (const w of t.waiters.splice(0)) w();
     await this.promote(); // a slot is free, and tasks chained on this one may start
+  }
+
+  private async handoff(t: Task): Promise<void> {
+    if (!t.quota || t.cancelling || !this.quota) return;
+    t.quota.until = await this.quota.exhausted(t.worker, t.quota.until, t.quota.message);
+    this.save(t);
+    if (!continueOnQuota() || t.handedOffTo) return;
+    const tried = [...new Set([...(t.tried ?? []), t.worker])];
+    let count = 0;
+    let prev = t;
+    const seen = new Set([t.id]);
+    while (prev.handedOffFrom) {
+      const parent = this.tasks.get(prev.handedOffFrom);
+      if (!parent || seen.has(parent.id)) break;
+      count++;
+      seen.add(parent.id);
+      prev = parent;
+    }
+    const next = count < 3 && t.result ? await this.quota.next(t.role ?? 'implement', tried) : undefined;
+    if (t.cancelling) return; // the lead may have cancelled while usage was being read
+    if (!next) {
+      const reason = count >= 3 ? 'the limit of 3 hand-offs was reached' : !t.result ? 'its changes could not be collected' : `no runnable entry in role ${t.role ?? 'implement'} remains (tried ${tried.join(', ')})`;
+      t.report = `${t.report ?? ''}\n\nOut of quota (resets ${resetTime(t.quota.until)}) and no other worker with usage left could take over: ${reason}.`;
+      this.save(t);
+      return;
+    }
+    const remaining = t.minutes - ((t.ended ?? Date.now()) - t.started) / 60_000;
+    const successor = await this.start(next.worker, t.task, {
+      context: t.context, after: t.id, role: t.role, effort: next.effort, team: t.team, consented: true,
+      minutes: Math.max(30, remaining), maxTurns: t.maxTurns, tried: [...tried, next.worker], handedOffFrom: t.id,
+      handoffNote: next.note || undefined,
+    });
+    const message = `${t.model ?? t.worker} ${this.quotaDescription(t)} (resets ${resetTime(t.quota.until)}) — task ${t.id} continues on ${this.tasks.get(successor.id)?.worker ?? next.worker}.`;
+    log(message);
+    void vscode.window.showInformationMessage(message);
   }
 
   /**
@@ -1878,7 +2447,8 @@ export class AgentTasks implements vscode.Disposable {
   }
 
   cancel(id: string): string {
-    const t = this.tasks.get(id);
+    const original = this.tasks.get(id);
+    const t = original && this.latest(original);
     if (!t) return `No task ${id}.`;
     if (t.status === 'queued') {
       t.status = 'cancelled';
@@ -1888,7 +2458,12 @@ export class AgentTasks implements vscode.Disposable {
       void this.promote(); // tasks chained on it fail now
       return `Cancelled ${id} before it started.`;
     }
-    if (t.status !== 'running') return `Task ${id} already ${t.status}.`;
+    if (t.status !== 'running') {
+      if (!t.handoffPending) return `Task ${id} already ${t.status}.`;
+      t.cancelling = true;
+      this.save(t);
+      return `Cancelled ${id}'s pending quota hand-off; its changes so far are kept.`;
+    }
     // Stays "running" until finish() has collected the changes, so wait_task waits for them.
     t.cancelling = true;
     t.error ??= 'stopped by the lead';
@@ -1915,21 +2490,45 @@ export class AgentTasks implements vscode.Disposable {
   async wait(id: string, seconds: number): Promise<{ text: string; isError?: boolean }> {
     const t = this.tasks.get(id);
     if (!t) return { text: this.unknownId(id), isError: true };
-    if (t.status === 'running' || t.status === 'queued') {
+    const deadline = Date.now() + Math.min(Math.max(seconds, 1), 240) * 1000;
+    let current = this.latest(t);
+    while ((current.status === 'running' || current.status === 'queued' || current.handoffPending) && Date.now() < deadline) {
       await new Promise<void>((resolve) => {
-        // At most 240 s: the whole MCP call must end inside Claude Code's 5-minute idle limit.
-        const timer = setTimeout(resolve, Math.min(Math.max(seconds, 1), 240) * 1000);
-        t.waiters.push(() => {
+        const wake = () => {
           clearTimeout(timer);
+          const index = current.waiters.indexOf(wake);
+          if (index >= 0) current.waiters.splice(index, 1);
           resolve();
-        });
+        };
+        const timer = setTimeout(wake, Math.max(1, deadline - Date.now()));
+        current.waiters.push(wake);
       });
+      current = this.latest(t);
     }
+    const line = this.handoffLine(t);
+    if (line.length > 1) {
+      if (current.status === 'running' || current.status === 'queued' || current.handoffPending) {
+        return { text: `Task ${id} was handed off to ${current.id} on ${current.worker} (${current.handoffNote ?? current.status}); still running — call wait_task("${id}") again now.` };
+      }
+      const header = line.slice(0, -1).map((part, i) => {
+        const minutes = Math.round(((part.ended ?? Date.now()) - part.started) / 60_000);
+        return `${part.id} on ${part.worker}: ${this.quotaDescription(part)} after ${minutes} min${part.quota?.until ? ` (resets ${resetTime(part.quota.until)})` : ''} → ${line[i + 1].id} on ${line[i + 1].worker}`;
+      }).join('\n');
+      return {
+        text: `Task ${id}: ${current.status} — quota hand-off line.\n${header}\n\n` + line.map((part) => this.taskResult(part, id, true).text).join('\n\n') +
+          `\nReview the diffs; if they should land, call apply_task_changes with task_id "${id}".`,
+        isError: current.status === 'failed' && !current.result,
+      };
+    }
+    return this.taskResult(t, id);
+  }
+
+  private taskResult(t: Task, id: string, handedOff = false): { text: string; isError?: boolean } {
     const secs = Math.round(((t.ended ?? Date.now()) - t.started) / 1000);
     if (t.status === 'queued') {
       return { text: `Task ${id} is queued${t.after ? ` — it starts when ${t.after} is done` : ' — waiting for a free slot'} — call wait_task again now.` };
     }
-    if (t.status === 'running') {
+    if (t.status === 'running' || t.handoffPending) {
       return { text: `Task ${id} is still running (${secs} s, ${t.turns} ${t.runner === 'codex' || t.runner === 'google' ? 'steps' : 'turns'}, ${t.toolUses} tool calls; last: ${t.lastAction ?? '—'}). Still running — call wait_task again now; don't report to the user yet.` };
     }
     let diff = '';
@@ -1940,8 +2539,8 @@ export class AgentTasks implements vscode.Disposable {
     const stopped = t.status !== 'done' && Boolean(t.result);
     return {
       text: [
-        `Task ${id}: ${t.status}${t.error ? ` (${t.error})` : ''} — ${t.worker}, ${secs} s, ${t.turns} ${t.runner === 'codex' || t.runner === 'google' ? 'steps' : 'turns'}${t.costUsd !== undefined ? `, ~$${t.costUsd.toFixed(3)} by Claude Code's estimate` : ''}.` +
-          (t.after ? ` Built on ${t.after}.` : '') +
+        `Task ${t.id}: ${t.status}${t.error ? ` (${t.error})` : ''} — ${t.worker}, ${secs} s, ${t.turns} ${t.runner === 'codex' || t.runner === 'google' ? 'steps' : 'turns'}${t.costUsd !== undefined ? `, ~$${t.costUsd.toFixed(3)} by Claude Code's estimate` : ''}.` +
+          (t.after ? ` Built on ${t.after}.` : '') + (t.handoffNote ? ` ${t.handoffNote}.` : '') +
           (t.snapshotNote ? `\n${t.snapshotNote}` : ''),
         `\nWorker's report:\n${t.report ?? '(none)'}`,
         t.patchFile
@@ -1951,8 +2550,8 @@ export class AgentTasks implements vscode.Disposable {
           ? `\nCreated by commands, NOT included (build output, caches…): ${t.sideEffects.slice(0, 20).join(', ')}${t.sideEffects.length > 20 ? ` and ${t.sideEffects.length - 20} more` : ''}.`
           : '',
         stopped && !t.report && t.lastText ? `\nIts last message before it was stopped:\n${t.lastText.slice(0, 3000)}` : '',
-        t.patchFile ? `\nReview the diff; if it should land, call apply_task_changes with task_id "${id}".` : '',
-        stopped
+        !handedOff && t.patchFile ? `\nReview the diff; if it should land, call apply_task_changes with task_id "${id}".` : '',
+        stopped && !handedOff
           ? `\nIt didn't finish, but its changes so far are kept: apply them, or continue with start_task and after: "${id}" ` +
             '(the follow-up starts from them and is told where this run stopped).'
           : '',
@@ -1981,9 +2580,10 @@ export class AgentTasks implements vscode.Disposable {
    * tree doesn't have.
    */
   async apply(id: string): Promise<{ text: string; isError?: boolean }> {
-    const t = this.tasks.get(id);
+    const original = this.tasks.get(id);
+    const t = original && this.latest(original);
     if (!t) return { text: this.unknownId(id), isError: true };
-    if (t.status === 'running' || t.status === 'queued') return { text: `Task ${id} is ${t.status}; wait for it to end first.`, isError: true };
+    if (t.status === 'running' || t.status === 'queued' || t.handoffPending) return { text: `Task ${id} is ${t.handoffPending ? 'handing off' : t.status}; wait for it to end first.`, isError: true };
     if (!t.result) return { text: `Task ${id} ${t.status} before it changed anything.`, isError: true };
     if (t.applied) return { text: `Task ${id} was already applied.`, isError: true };
     const chain = this.chain(t);

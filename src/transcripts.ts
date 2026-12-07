@@ -120,6 +120,9 @@ export class Transcripts implements vscode.TextDocumentContentProvider, vscode.D
     this.pending = setTimeout(() => {
       this.pending = undefined;
       for (const doc of vscode.workspace.textDocuments) if (doc.uri.scheme === SCHEME) this.changed.fire(doc.uri);
+      // Team members write their own logs while the lead is silent: keep their open transcripts polling.
+      const running = new Set(this.tasks.list().filter((t) => t.team && t.status === 'running').map((t) => t.id));
+      if (vscode.workspace.textDocuments.some((doc) => doc.uri.scheme === SCHEME && doc.uri.path.split('/')[1] === 'task' && running.has(doc.uri.path.split('/')[2]))) this.refreshSoon();
     }, 1000);
   }
 

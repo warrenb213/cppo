@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.25.0 — 2026-12-07
+
+### Added
+
+- **Quota hand-off.** A Google AI swarm on Carbon ran 70 minutes, then agy stopped it: "Individual quota reached… Resets in 2h20m". The task failed with only "Google AI run failed: ERROR", and the lead's follow-up on Neon, on the same Gemini quota, failed in 0 seconds. Now:
+  - **The runner's own error is kept** (agy's result error, Codex's failed turn, Claude Code's error result), and a plan or usage limit is recognised as such, with its reset time when the message gives one, else from the provider's usage report. A per-minute rate limit is not taken for one.
+  - **A used-up plan is skipped until it resets** — for Google AI only the model group that ran out (Gemini, or the Claude and GPT models). Role calls, consultations, tasks named by worker and queued tasks all go elsewhere, and say why. So is a plan whose own report (read in the last 15 minutes) shows a window at the hand-off share: past 100% Google AI kept serving a test task, which on paid plans can draw on AI credits, so waiting for a failure would spend them.
+  - **The task continues on another worker.** The next worker of its role with usage left (`implement`'s chain for a task started by worker name) takes over from the changes so far. It is told the previous worker ran out, given its last message, and asked to check the state first, as an edit may have been cut off. Up to 3 hand-offs per task; team mode carries over; a notification says who took over.
+  - **Before the limit, too.** A running task's plan is read every 10 minutes (agy's `/usage`, Codex's rate limits and Z.ai's quota cost nothing); at 97% of a window the run is stopped and handed off, rather than cut off mid-edit at 100%. Codex's model-specific buckets count only for that model.
+  - **The lead keeps one id.** `wait_task` on the original follows the hand-offs and returns each part's report and diff; `apply_task_changes` applies them all; `cancel_task` stops the part that's running; the Stop hook waits for the last part; `list_tasks` shows the line.
+  - Settings: `cppo.agentTasks.onQuota` (`continue`, or `stop` for the old behaviour) and `cppo.agentTasks.handoffAtPct` (default 97; 100 = only when the plan runs out).
+- **Team members in transcripts.** A team task's transcript showed only the lead: a Google AI swarm's members and Codex's sub-agents were missing, and Claude Code's subagents were mixed into the lead's steps with nothing saying which agent did what. Now the lead's run marks where it starts each member, and a *Team* section follows with one part per member — its name or description and model, its assignment, messages, thinking, tool calls and results, and for Claude Code subagents how it ended (tokens, tool uses, time). Open transcripts keep following the members while the task runs. When the task ends, each member's log is copied into the task's folder (up to 5 MB each), so the transcript survives restarts and Codex's cleanup of its sessions.
+
 ## 1.24.0 — 2026-12-05
 
 ### Changed

@@ -6,6 +6,7 @@ import { createInterface } from 'readline';
 import { execFile, spawn } from 'child_process';
 import { log } from './log';
 import { LIMIT_SNIPPET } from './proc';
+import { saveMemberLog } from './memberLogs';
 import type { UsageEntry, UsageWindow } from './usage';
 
 /**
@@ -77,11 +78,10 @@ export const AGENT_DISABLED = ['apps', 'plugins', 'browser_use', 'browser_use_ex
 
 export interface CodexTeamUsage { inTok: number; outTok: number; members: number }
 
-/** Include sub-agent usage, then restore ephemeral behavior by deleting only this task's rollouts. */
-export async function collectCodexTeamUsage(home: string, threadId: string, started: number, beforeCleanup?: (usage: CodexTeamUsage) => void): Promise<CodexTeamUsage> {
-  const total = { inTok: 0, outTok: 0, members: 0 };
-  const cleanup: string[] = [];
-  if (!threadId) return total;
+/** Only the first line can establish that a rollout belongs to this team. */
+export function findCodexTeamRollouts(home: string, threadId: string, started: number): Array<{ id: string; file: string }> {
+  const found: Array<{ id: string; file: string }> = [];
+  if (!threadId) return found;
   // Codex partitions sessions by LOCAL date, including across midnight and DST changes.
   const day = new Date(started);
   day.setHours(0, 0, 0, 0);
@@ -92,42 +92,64 @@ export async function collectCodexTeamUsage(home: string, threadId: string, star
   for (; day <= end; day.setDate(day.getDate() + 1)) {
     const dir = path.join(home, 'sessions', String(day.getFullYear()), String(day.getMonth() + 1).padStart(2, '0'), String(day.getDate()).padStart(2, '0'));
     let entries: fs.Dirent[];
-    try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); }
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); }
     catch { continue; }
     for (const entry of entries) {
       if (!entry.isFile() || !/^rollout-.*\.jsonl$/.test(entry.name)) continue;
       const file = path.join(dir, entry.name);
-      const input = fs.createReadStream(file, { encoding: 'utf8' });
-      const lines = createInterface({ input, crlfDelay: Infinity });
-      let first = true;
-      let id: string | undefined;
-      let usage: CodexEvent['usage'];
+      let fd: number | undefined;
       try {
-        for await (const line of lines) {
-          if (first) {
-            first = false;
-            const meta = JSON.parse(line);
-            if (meta?.type !== 'session_meta' || meta.payload?.session_id !== threadId || typeof meta.payload.id !== 'string') break;
-            id = meta.payload.id;
-          } else {
-            try {
-              const ev = JSON.parse(line);
-              if (ev?.payload?.type === 'token_count' && ev.payload.info?.total_token_usage) usage = ev.payload.info.total_token_usage;
-            } catch { /* tolerate partial or malformed event lines */ }
-          }
+        fd = fs.openSync(file, 'r');
+        const chunks: Buffer[] = [];
+        let length = 0;
+        // Metadata can include long instructions, but never read an entire rollout to identify it.
+        while (length < 5 * 1024 * 1024) {
+          const buf = Buffer.alloc(8192);
+          const n = fs.readSync(fd, buf, 0, buf.length, length);
+          if (!n) break;
+          const nl = buf.subarray(0, n).indexOf(10);
+          chunks.push(buf.subarray(0, nl < 0 ? n : nl));
+          length += n;
+          if (nl >= 0) break;
         }
-        if (!id) continue; // never delete a file without a matching first line
-        if (id !== threadId) {
-          total.members++;
-          total.inTok += usage?.input_tokens ?? 0;
-          total.outTok += (usage?.output_tokens ?? 0) + (usage?.reasoning_output_tokens ?? 0);
+        const meta = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if (meta?.type === 'session_meta' && meta.payload?.session_id === threadId && typeof meta.payload.id === 'string') {
+          found.push({ id: meta.payload.id, file });
         }
-        cleanup.push(file);
-      } catch { /* unreadable files or invalid metadata: skip */ }
-      finally {
-        lines.close();
-        input.destroy();
+      } catch { /* missing, partial or unrelated metadata */ }
+      finally { if (fd !== undefined) fs.closeSync(fd); }
+    }
+  }
+  return found;
+}
+
+/** Include sub-agent usage and save their transcripts before restoring ephemeral behavior. */
+export async function collectCodexTeamUsage(home: string, threadId: string, started: number, beforeCleanup?: (usage: CodexTeamUsage) => void, taskDir?: string): Promise<CodexTeamUsage> {
+  const total = { inTok: 0, outTok: 0, members: 0 };
+  const cleanup: string[] = [];
+  for (const { id, file } of findCodexTeamRollouts(home, threadId, started)) {
+    const input = fs.createReadStream(file, { encoding: 'utf8' });
+    const lines = createInterface({ input, crlfDelay: Infinity });
+    let usage: CodexEvent['usage'];
+    try {
+      for await (const line of lines) {
+        try {
+          const ev = JSON.parse(line);
+          if (ev?.payload?.type === 'token_count' && ev.payload.info?.total_token_usage) usage = ev.payload.info.total_token_usage;
+        } catch { /* tolerate partial or malformed event lines */ }
       }
+      if (id !== threadId) {
+        total.members++;
+        total.inTok += usage?.input_tokens ?? 0;
+        total.outTok += (usage?.output_tokens ?? 0) + (usage?.reasoning_output_tokens ?? 0);
+        // Leave the live file intact if its snapshot couldn't be saved.
+        if (taskDir && !saveMemberLog(taskDir, id, file)) continue;
+      }
+      cleanup.push(file);
+    } catch { /* unreadable files: skip */ }
+    finally {
+      lines.close();
+      input.destroy();
     }
   }
   // Persist the totals before any deletion, so a restart during finish can't lose member usage.
@@ -428,6 +450,10 @@ export interface CodexEvent {
     aggregated_output?: string;
     exit_code?: number | null;
     status?: string;
+    sender_thread_id?: string;
+    receiver_thread_ids?: string[];
+    prompt?: string;
+    agents_states?: Record<string, { status?: string; message?: string } | string>;
     changes?: Array<{ path?: string; kind?: string }>;
     server?: string;
     tool?: string;
