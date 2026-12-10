@@ -81,6 +81,10 @@ export class Transcripts implements vscode.TextDocumentContentProvider, vscode.D
   async pick(workerId?: string): Promise<void> {
     type Item = vscode.QuickPickItem & { uri: vscode.Uri; at: number };
     const items: Item[] = [
+      ...(!workerId ? this.tasks.plansList().map((p) => ({
+        label: `$(list-tree) Plan ${p.id}`, description: `${p.done}/${p.total} steps · ${p.status}${p.applied ? ', applied' : ''}`,
+        detail: p.title, uri: vscode.Uri.from({ scheme: SCHEME, path: `/task/${p.id}/transcript.md` }), at: Date.now(),
+      })) : []),
       ...this.tasks.list().filter((t) => !workerId || t.worker === workerId).map((t) => ({
         label: `$(${t.status === 'running' ? 'sync~spin' : t.status === 'queued' ? 'clock' : t.status === 'done' ? 'check' : 'error'}) Agent task ${t.id}`,
         description: `${workerId ? '' : `${t.worker} · `}${t.waitUntil && t.status === 'queued' ? 'waiting for a reset until ' + new Date(t.waitUntil).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false }) : t.status}${t.applied ? ', applied' : ''} · ${t.files} file${t.files === 1 ? '' : 's'} · ${new Date(t.started).toLocaleTimeString()}`,

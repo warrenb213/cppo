@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as crypto from 'crypto';
-import { execFile, execFileSync, spawn, ChildProcess } from 'child_process';
+import { spawn, ChildProcess } from 'child_process';
 import { distantReset, type TaskView } from './handoff';
 import { workingRoot } from './workdir';
 import { WorkerHistory, taskRecord } from './workerStats';
@@ -18,6 +18,8 @@ import { killSession, LIMIT_SNIPPET, sessionPids } from './proc';
 import { CheckResult, linkDependencies, runTaskChecks } from './taskChecks';
 import { BriefingSummary, briefingSummary, clipBriefing } from './briefing';
 import { projectBriefing, workspaceRepoRoot } from './projectRepo';
+import { planSteps, PlanStep } from './taskPlans';
+import { git, IDENTITY, retainCommit, deleteRefs, mergeTree, mergeCommits, treeCommit, conflictMarkers, requireMergeTree } from './taskGit';
 
 /**
  * Agent tasks: a worker that does real work, not just answers.
@@ -139,8 +141,39 @@ function continueOnQuota(): boolean {
 }
 
 type Status = 'queued' | 'running' | 'done' | 'failed' | 'cancelled';
-type LineReason = 'quota' | 'checks';
+type LineReason = 'quota' | 'checks' | 'resolve' | 'integration';
 interface CheckConfig { command: string; rounds: number; minutes: number }
+export class TaskStartValidationError extends Error {}
+
+interface ApplyCheckJob {
+  ids: string; tree: string; result: string; command: string; started: number;
+  cancelled: boolean; child?: ChildProcess; verdict?: CheckResult; done: Promise<void>;
+}
+
+interface ApplyTarget {
+  id: string; repo: string; base: string; result: string; parts: Task[]; plan?: Plan;
+}
+
+export interface StartOptions {
+  context?: string; after?: string | string[]; include?: string[]; minutes?: number; maxTurns?: number;
+  role?: string; effort?: Effort; explicitEffort?: Effort; team?: boolean; consented?: boolean;
+  tried?: string[]; handedOffFrom?: string; handoffNote?: string; lineReason?: LineReason;
+  checks?: boolean; checkConfig?: CheckConfig; review?: boolean;
+  waitUntil?: number; waitReason?: string; routeWorker?: string;
+  id?: string; repo?: string; base?: string; overlay?: string; resolves?: string[]; conflictNote?: string; conflictedFiles?: string[]; snapshotNote?: string;
+  planId?: string; planKey?: string; planKind?: 'step' | 'integration' | 'checks';
+}
+
+interface Plan {
+  id: string; owner: string; repo: string; title: string; context?: string; steps: PlanStep[];
+  base: string; result?: string; started: number; ended?: number; snapshotNote?: string;
+  status: 'running' | 'integrating' | 'checking' | 'reviewing' | 'done' | 'failed' | 'cancelled';
+  reviewEnabled: boolean; review?: TaskReview; checks?: CheckResult; checkConfig: CheckConfig;
+  workTask?: string; workKind?: 'integration' | 'checks'; fixRound: number;
+  notes: string[]; error?: string; applied?: boolean; taskIds: string[];
+  supervisor?: number; checkPid?: number; integrationTasks?: string[]; conflictedFiles?: string[];
+}
+export type TaskStarter = (args: Record<string, unknown>, opts?: StartOptions) => Promise<{ id: string }>;
 
 interface Task {
   id: string;
@@ -162,7 +195,14 @@ interface Task {
   /** Google home is needed to find member logs even without a live CLI context. */
   agyHome?: string;
   /** Builds on this task's result (chained tasks). */
-  after?: string;
+  after?: string | string[];
+  resolves?: string[];
+  planId?: string;
+  planKey?: string;
+  planKind?: 'step' | 'integration' | 'checks';
+  overlay?: string;
+  conflictNote?: string;
+  conflictedFiles?: string[];
   /** Commit of the task's included changes on top of `base` — what a chained task starts from. */
   result?: string;
   status: Status;
@@ -390,27 +430,11 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function git(cwd: string, args: string[], env?: NodeJS.ProcessEnv, opts: { timeoutMs?: number; input?: string } = {}): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const child = execFile(
-      'git',
-      args,
-      { cwd, env: { ...process.env, ...env }, maxBuffer: 256 * 1024 * 1024, timeout: opts.timeoutMs ?? 0, killSignal: 'SIGKILL' },
-      (err, stdout, stderr) => {
-        if (err) {
-          const killed = (err as { killed?: boolean }).killed;
-          reject(new Error(killed ? `git ${args[0]} took longer than ${Math.round((opts.timeoutMs ?? 0) / 1000)} s and was stopped` : `git ${args[0]}: ${(stderr || err.message).toString().trim().split('\n').slice(-2).join(' ')}`));
-        } else resolve(stdout.toString());
-      }
-    );
-    if (opts.input !== undefined) child.stdin?.end(opts.input);
-  });
-}
-
 /** Lists NUL-separated paths from a git command, streaming (an untracked tree can be huge), up to `max`. */
-function gitPaths(cwd: string, args: string[], max: number): Promise<{ paths: string[]; truncated: boolean }> {
+function gitPaths(cwd: string, args: string[], max: number, env?: NodeJS.ProcessEnv): Promise<{ paths: string[]; truncated: boolean }> {
   return new Promise((resolve, reject) => {
-    const child = spawn('git', args, { cwd, stdio: ['ignore', 'pipe', 'ignore'] });
+    const child = spawn('git', args, { cwd, env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'ignore'] });
+    const timer = setTimeout(() => child.kill('SIGKILL'), SNAPSHOT_GIT_TIMEOUT_MS);
     const paths: string[] = [];
     let buf = '';
     let truncated = false;
@@ -427,17 +451,14 @@ function gitPaths(cwd: string, args: string[], max: number): Promise<{ paths: st
         buf = buf.slice(i + 1);
       }
     });
-    child.on('error', reject);
-    child.on('close', () => resolve({ paths, truncated }));
+    child.on('error', (err) => { clearTimeout(timer); reject(err); });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (code !== 0 && !truncated) reject(new Error(`git ${args[0]} could not list files (exit ${code ?? 'signal'})`));
+      else resolve({ paths, truncated });
+    });
   });
 }
-
-const IDENTITY = {
-  GIT_AUTHOR_NAME: 'CPPO',
-  GIT_AUTHOR_EMAIL: 'agent-task@localhost',
-  GIT_COMMITTER_NAME: 'CPPO',
-  GIT_COMMITTER_EMAIL: 'agent-task@localhost',
-};
 
 /** For a task built on one that didn't finish: where that run stopped. */
 function continuation(pred: Task | undefined, successor?: Task): string {
@@ -957,6 +978,22 @@ const RUN_INSTRUCTIONS =
 
 export class AgentTasks implements vscode.Disposable {
   private readonly tasks = new Map<string, Task>();
+  private readonly plans = new Map<string, Plan>();
+  private starter?: TaskStarter;
+  private readonly planRuns = new Map<string, Promise<void>>();
+  private readonly planDirty = new Set<string>();
+  private disposed = false;
+  private restoring = true;
+  private readonly recovery: Promise<void>;
+
+  setTaskStarter(starter: TaskStarter): void {
+    this.starter = starter;
+    void Promise.resolve().then(() => this.advancePlans());
+  }
+
+  private afterIds(after: string | string[] | undefined): string[] {
+    return typeof after === 'string' ? after ? [after] : [] : after ?? [];
+  }
   /** Fires when any task changes — the account's status bar item shows them (statusBar.ts). */
   readonly onDidChange = new vscode.EventEmitter<void>();
   /** Above 0 while a saved log is replayed: render() and kill() are held back until it ends. */
@@ -979,12 +1016,19 @@ export class AgentTasks implements vscode.Disposable {
     private readonly quota?: QuotaHooks
   ) {
     try { this.history.backfill(this.root()); } catch (err) { log(`worker history: ${err}`); }
+    this.restorePlans();
     this.restore();
-    void Promise.resolve().then(() => this.reconcileRestored()).catch((err) => log(`agent tasks: restoring after a restart failed — ${(err as Error).message}`));
-    this.prune();
+    this.recovery = Promise.resolve().then(() => this.reconcileRestored())
+      .catch((err) => log(`agent tasks: restoring after a restart failed — ${(err as Error).message}`))
+      .finally(() => { this.restoring = false; this.advancePlans(); });
+    void this.prune().catch((err) => log(`agent tasks: pruning failed — ${err}`));
   }
 
   view(id: string): TaskView | undefined {
+    const p = this.plans.get(id);
+    if (p) return { id, worker: 'plan', status: this.planFinished(p) && !this.planTasks(p).some((t) => this.taskBusy(t)) ? p.status as Status : 'running',
+      minutes: Math.round(((p.ended ?? Date.now()) - p.started) / 60_000), turns: 0,
+      lastAction: p.status, files: 0, applied: !!p.applied };
     const original = this.tasks.get(id);
     const t = original && this.latest(original);
     if (!t) return undefined;
@@ -1022,13 +1066,16 @@ export class AgentTasks implements vscode.Disposable {
   private waitChain(t: Task): Task[] {
     const chain: Task[] = [];
     const seen = new Set<string>();
-    while (!seen.has(t.id)) {
-      chain.push(t);
-      seen.add(t.id);
-      const pred = t.status === 'queued' && t.after ? this.tasks.get(t.after) : undefined;
-      if (!pred) break;
-      t = this.latest(pred);
-    }
+    const visit = (part: Task) => {
+      if (seen.has(part.id)) return;
+      seen.add(part.id);
+      chain.push(part);
+      if (part.status === 'queued') for (const id of this.afterIds(part.after)) {
+        const pred = this.tasks.get(id);
+        if (pred) visit(this.latest(pred));
+      }
+    };
+    visit(t);
     return chain;
   }
 
@@ -1084,6 +1131,7 @@ export class AgentTasks implements vscode.Disposable {
     return {
       v: 1,
       id: t.id, owner: t.owner, worker: t.worker, task: t.task, context: t.context, after: t.after, result: t.result,
+      resolves: t.resolves, planId: t.planId, planKey: t.planKey, planKind: t.planKind, overlay: t.overlay, conflictNote: t.conflictNote, conflictedFiles: t.conflictedFiles,
       team: t.team, teamMembers: t.teamMembers, briefing: t.briefing, codexHome: t.codexHome, codexThreadId: t.codexThreadId,
       codexTeamUsage: t.codexTeamUsage,
       status: t.status, repo: t.repo, base: t.base, worktree: t.worktree, started: t.started, launched: t.launched, ended: t.ended,
@@ -1167,7 +1215,14 @@ export class AgentTasks implements vscode.Disposable {
         codexTeamUsage: j.codexTeamUsage && typeof j.codexTeamUsage === 'object' &&
           typeof (j.codexTeamUsage as CodexTeamUsage).inTok === 'number' && typeof (j.codexTeamUsage as CodexTeamUsage).outTok === 'number' &&
           typeof (j.codexTeamUsage as CodexTeamUsage).members === 'number' ? j.codexTeamUsage as CodexTeamUsage : undefined,
-        after: typeof j.after === 'string' ? j.after : undefined,
+        after: typeof j.after === 'string' ? j.after : Array.isArray(j.after) ? j.after.filter((x): x is string => typeof x === 'string') : undefined,
+        resolves: Array.isArray(j.resolves) ? j.resolves.filter((x): x is string => typeof x === 'string') : undefined,
+        planId: typeof j.planId === 'string' ? j.planId : undefined,
+        planKey: typeof j.planKey === 'string' ? j.planKey : undefined,
+        planKind: j.planKind === 'step' || j.planKind === 'integration' || j.planKind === 'checks' ? j.planKind : undefined,
+        overlay: typeof j.overlay === 'string' ? j.overlay : undefined,
+        conflictNote: typeof j.conflictNote === 'string' ? j.conflictNote : undefined,
+        conflictedFiles: Array.isArray(j.conflictedFiles) ? j.conflictedFiles.filter((x): x is string => typeof x === 'string') : undefined,
         result: typeof j.result === 'string' ? j.result : undefined,
         status,
         dir, repo: typeof j.repo === 'string' ? j.repo : '',
@@ -1188,7 +1243,7 @@ export class AgentTasks implements vscode.Disposable {
           typeof (j.quota as Task['quota'])?.at === 'number' ? j.quota as Task['quota'] : undefined,
         handedOffTo: typeof j.handedOffTo === 'string' ? j.handedOffTo : undefined,
         handedOffFrom: typeof j.handedOffFrom === 'string' ? j.handedOffFrom : undefined,
-        lineReason: j.lineReason === 'checks' ? 'checks' : j.handedOffFrom ? 'quota' : undefined,
+        lineReason: ['checks', 'resolve', 'integration'].includes(String(j.lineReason)) ? j.lineReason as LineReason : j.handedOffFrom ? 'quota' : undefined,
         skipChecks: j.skipChecks === true,
         skipReview: j.skipReview === true,
         checkConfig: j.checkConfig && typeof (j.checkConfig as CheckConfig).command === 'string' ? j.checkConfig as CheckConfig : undefined,
@@ -1265,6 +1320,10 @@ export class AgentTasks implements vscode.Disposable {
    */
   private async reconcileRestored(): Promise<void> {
     for (const t of [...this.tasks.values()]) {
+      try {
+        if (t.base) await retainCommit(t.repo, `refs/cppo/tasks/${t.id}/base`, t.base);
+        if (t.result) await retainCommit(t.repo, `refs/cppo/tasks/${t.id}/result`, t.result);
+      } catch (err) { log(`agent task ${t.id}: retaining saved commits failed — ${err}`); }
       // Task state survives a host restart; restore its still-live plan block as well.
       if (t.quota?.until && t.quota.until > Date.now()) await this.quota?.exhausted(t.worker, t.quota.until, t.quota.message, t.quota.scopes);
       if (t.phase === 'checking' || t.phase === 'reviewing' || t.checkFixPending) {
@@ -1408,38 +1467,80 @@ export class AgentTasks implements vscode.Disposable {
     } catch { /* nothing yet */ }
     const keep = new Set<string>();
     const visit = (id: unknown) => {
+      if (Array.isArray(id)) { id.forEach(visit); return; }
       if (typeof id !== 'string' || keep.has(id) || !states.has(id)) return;
       keep.add(id);
       const j = states.get(id)!;
       visit(j.after);
       visit(j.handedOffFrom);
+      visit(j.resolves);
     };
-    for (const j of states.values()) if (j.status === 'queued') { visit(j.after); visit(j.handedOffFrom); }
+    for (const j of states.values()) if (j.status === 'queued' || j.status === 'running') { visit(j.after); visit(j.handedOffFrom); visit(j.resolves); }
+    for (const p of this.plans.values()) for (const id of p.taskIds) visit(id);
+    // Other windows' plans protect their task records too.
+    try {
+      for (const name of fs.readdirSync(path.join(this.root(), 'plans'))) {
+        try {
+          const p = JSON.parse(fs.readFileSync(path.join(this.root(), 'plans', name), 'utf8')) as Plan;
+          for (const id of p.taskIds ?? []) visit(id);
+        } catch { /* unrelated file */ }
+      }
+    } catch { /* no plans */ }
     return keep;
   }
 
   /** Old task folders go, except queued tasks and the tasks they build on (dependents of weekly reset waits). */
-  private prune(): void {
+  private async prune(): Promise<void> {
     try {
+      const plans = new Map([...this.savedPlans(), ...this.plans.values()].map((p) => [p.id, p]));
+      const states = new Map<string, Record<string, unknown>>();
+      for (const name of fs.readdirSync(this.root())) {
+        const j = this.readState(path.join(this.root(), name));
+        if (j) states.set(name, j);
+      }
+      for (const t of this.tasks.values()) states.set(t.id, this.stateOf(t));
+      for (const p of plans.values()) {
+        const ids = new Set([...p.taskIds, ...[...states].filter(([, j]) => j.planId === p.id).map(([id]) => id)]);
+        const busy = [...ids].some((id) => { const j = states.get(id); return j?.status === 'running' || j?.status === 'queued' || j?.outcomePending || j?.checkFixPending; });
+        if (!this.planFinished(p) || busy || Date.now() - (p.ended ?? p.started) <= KEEP_DAYS * 86_400_000) continue;
+        const depends = (id: string, seen = new Set<string>()): boolean => {
+          if (id === p.id || ids.has(id)) return true;
+          if (seen.has(id)) return false;
+          seen.add(id);
+          const j = states.get(id);
+          if (!j) return false;
+          return [j.after, j.handedOffFrom, j.resolves].flatMap((value) => typeof value === 'string' ? [value] : Array.isArray(value) ? value : [])
+            .some((key) => typeof key === 'string' && depends(key, seen));
+        };
+        // Another window's queued work can still need this plan's records.
+        const external = [...states].some(([id, j]) => !ids.has(id) && (j.status === 'queued' || j.status === 'running') && depends(id)) ||
+          [...plans.values()].some((other) => other.id !== p.id && other.taskIds.some((id) => ids.has(id)));
+        if (external) continue;
+        for (const id of ids) {
+          const t = this.tasks.get(id);
+          if (t && (t.status === 'running' || t.status === 'queued')) continue;
+          await this.pruneTaskRecord(p.repo, id);
+        }
+        await this.removeRecordWorktrees(p.repo, this.planDir(p));
+        try { await deleteRefs(p.repo, `refs/cppo/plans/${p.id}`); }
+        catch (err) { log(`agent plan ${p.id}: pruning refs failed — ${err}`); }
+        fs.rmSync(this.planFile(p.id), { force: true });
+        fs.rmSync(this.planDir(p), { recursive: true, force: true });
+        this.plans.delete(p.id);
+      }
       const keep = this.neededByQueued();
       for (const name of fs.readdirSync(this.root())) {
+        if (name === 'plans') continue;
         const dir = path.join(this.root(), name);
         const j = this.readState(dir);
         const ageFrom = typeof j?.launched === 'number' ? j.launched : fs.statSync(dir).mtimeMs;
         if (Date.now() - ageFrom > KEEP_DAYS * 86_400_000) {
           // A worktree the old dispose() would have removed: take it out of the
           // user's repo before the task dir that names it disappears.
-          if (j?.status === 'queued' || keep.has(name)) continue;
+          if (j?.status === 'queued' || j?.status === 'running' || keep.has(name)) continue;
           const repo = typeof j?.repo === 'string' ? j.repo : undefined;
-          for (const worktree of [path.join(dir, 'worktree'), path.join(dir, 'check')]) {
-            if (!fs.existsSync(worktree) || !repo) continue;
-            try {
-              execFileSync('git', ['-C', repo, 'worktree', 'remove', '--force', worktree], { stdio: 'ignore', timeout: 60_000 });
-            } catch {
-              /* best effort — `git worktree prune` will settle the rest */
-            }
-          }
-          fs.rmSync(dir, { recursive: true, force: true });
+          if (repo) await this.pruneTaskRecord(repo, name);
+          else fs.rmSync(dir, { recursive: true, force: true });
         }
       }
     } catch {
@@ -1447,7 +1548,25 @@ export class AgentTasks implements vscode.Disposable {
     }
   }
 
+  private async removeRecordWorktrees(repo: string, dir: string): Promise<void> {
+    for (const worktree of [path.join(dir, 'worktree'), path.join(dir, 'check')]) {
+      if (!fs.existsSync(worktree)) continue;
+      try { await git(repo, ['worktree', 'remove', '--force', worktree], undefined, { timeoutMs: 60_000 }); }
+      catch (err) { log(`agent tasks: removing old worktree failed — ${err}`); }
+    }
+  }
+
+  private async pruneTaskRecord(repo: string, id: string): Promise<void> {
+    const dir = path.join(this.root(), id);
+    await this.removeRecordWorktrees(repo, dir);
+    try { await deleteRefs(repo, `refs/cppo/tasks/${id}`); }
+    catch (err) { log(`agent task ${id}: pruning refs failed — ${err}`); }
+    fs.rmSync(dir, { recursive: true, force: true });
+    this.tasks.delete(id);
+  }
+
   private render(): void {
+    if (!this.disposed) this.advancePlans();
     if (this.replaying > 0) return; // a replayed log paints no intermediate states
     this.onDidChange.fire();
   }
@@ -1479,7 +1598,9 @@ export class AgentTasks implements vscode.Disposable {
       }
     });
     if (all.length > max) lines.push(`_…and ${all.length - max} earlier_`);
-    return { active, lines };
+    const plans = this.plansList();
+    lines.unshift(...plans.slice(0, max).map((p) => `[Plan ${md(p.title)}](command:cppo.showAgentTaskTranscript?${encodeURIComponent(JSON.stringify([p.id]))}) · ${p.done}/${p.total} steps · ${p.status}${p.applied ? ' · applied' : ''}`));
+    return { active: active + plans.filter((p) => !['done', 'failed', 'cancelled'].includes(p.status)).length, lines };
   }
 
   /** This window's tasks, newest first (the transcript pickers). */
@@ -1509,12 +1630,15 @@ export class AgentTasks implements vscode.Disposable {
         const applied = ended && t.files?.length ? (t.applied ? ' · applied' : ' · not applied') : '';
         return `${t.id} · ${t.worker}${t.team ? ' · team' : ''} · ${t.handoffPending ? 'running' : this.waiting(t) || t.status}${t.phase ? ` · ${t.phase}` : ''}${this.handoffLabel(t)} · started ${ago} min ago · ${t.turns} ${steps} · ${t.files?.length ?? 0} files${applied} — "${t.task.slice(0, 80).replace(/\s+/g, ' ')}"`;
       });
-    if (!rows.length) return filter ? `No ${filter} tasks in this window.` : 'No tasks in this window yet — start_task begins one.';
-    return rows.join('\n') + '\n(running: call wait_task; finished and not applied: review with wait_task, then apply_task_changes)';
+    if (!rows.length && !this.plans.size) return filter ? `No ${filter} tasks in this window.` : 'No tasks in this window yet — start_task begins one.';
+    const plans = this.plansList().map((p) => `${p.id} · ${p.title} · ${p.done}/${p.total} steps · ${p.status}${p.applied ? ' · applied' : ''}`);
+    return [...plans, ...rows].join('\n') + '\n(running: call wait_task; finished and not applied: review with wait_task, then apply_task_changes)';
   }
 
   /** A task's run as a readable Markdown transcript, from its log; undefined for an unknown task. */
   transcript(id: string): string | undefined {
+    const p = this.plans.get(id);
+    if (p) return this.planTranscript(p);
     const t = this.tasks.get(id);
     if (!t) return undefined;
     const secs = Math.round(((t.ended ?? Date.now()) - (t.launched ?? t.started)) / 1000);
@@ -1608,7 +1732,7 @@ export class AgentTasks implements vscode.Disposable {
       const built = projectBriefing(t.repo, t.runner, {
         checks: t.skipChecks ? '' : t.checkConfig?.command,
         // Before the first save, the new record isn't on disk yet; seed with its predecessor.
-        excludeTaskId: t.handedOffFrom ?? t.after ?? t.id,
+        excludeTaskId: t.handedOffFrom ?? (typeof t.after === 'string' ? t.after : undefined) ?? t.id,
       });
       if (!built.text) {
         if (t.briefing) fs.rmSync(file, { force: true });
@@ -1639,9 +1763,9 @@ export class AgentTasks implements vscode.Disposable {
    * above (.gitignore respected). Returns the commit and a note of what was left
    * out.
    */
-  private async snapshot(repo: string, dir: string, include: string[]): Promise<{ commit: string; note?: string; copied?: string }> {
+  private async snapshot(repo: string, dir: string, include: string[], ref = `refs/cppo/tasks/${path.basename(dir)}/base`): Promise<{ commit: string; note?: string; copied?: string }> {
     const prev = this.snapshotLocks.get(repo) ?? Promise.resolve();
-    const run = prev.catch(() => undefined).then(() => this.snapshotNow(repo, dir, include));
+    const run = prev.catch(() => undefined).then(() => this.snapshotNow(repo, dir, include, ref));
     this.snapshotLocks.set(repo, run);
     try {
       return await run;
@@ -1650,7 +1774,7 @@ export class AgentTasks implements vscode.Disposable {
     }
   }
 
-  private async snapshotNow(repo: string, dir: string, include: string[]): Promise<{ commit: string; note?: string; copied?: string }> {
+  private async snapshotNow(repo: string, dir: string, include: string[], ref = `refs/cppo/tasks/${path.basename(dir)}/base`): Promise<{ commit: string; note?: string; copied?: string }> {
     const T = { timeoutMs: SNAPSHOT_GIT_TIMEOUT_MS };
     const head = (await git(repo, ['rev-parse', '--verify', 'HEAD']).catch(() => '')).trim();
     if (!head) throw new Error('The repository has no commits yet — agent tasks start from one.');
@@ -1665,8 +1789,15 @@ export class AgentTasks implements vscode.Disposable {
       throw new Error(`A checkout of this repository's tracked files is ${(checkout / 1024 ** 3).toFixed(1)} GB — too big to copy for an agent task (limit ${CHECKOUT_MAX_BYTES / 1024 ** 3} GB).`);
     }
     const index = path.join(dir, 'index');
+    fs.rmSync(index, { force: true });
     const real = path.resolve(repo, (await git(repo, ['rev-parse', '--git-path', 'index'])).trim());
-    if (fs.existsSync(real)) fs.copyFileSync(real, index);
+    if (fs.existsSync(real)) {
+      const stat = fs.statSync(real);
+      fs.copyFileSync(real, index);
+      // Preserve Git's racy-index detection when copying the stat cache.
+      fs.utimesSync(index, stat.atime, stat.mtime);
+    }
+    else await git(repo, ['read-tree', head], { GIT_INDEX_FILE: index }, T);
     const env = { GIT_INDEX_FILE: index, GIT_LITERAL_PATHSPECS: '1', ...IDENTITY };
     const lfs = async (paths: string[]): Promise<Set<string>> => {
       if (paths.length === 0) return new Set();
@@ -1684,7 +1815,7 @@ export class AgentTasks implements vscode.Disposable {
     const notes: string[] = [];
 
     // Tracked changes (modified, deleted), minus LFS-managed files.
-    const changed = (await gitPaths(repo, ['diff', '--name-only', '-z', 'HEAD'], 100_000)).paths;
+    const changed = (await gitPaths(repo, ['diff', '--name-only', '-z', 'HEAD'], 100_000, env)).paths;
     const lfsChanged = await lfs(changed);
     await addPaths(changed.filter((p) => !lfsChanged.has(p)));
     if (lfsChanged.size) notes.push(`${lfsChanged.size} modified Git LFS file(s) (e.g. ${[...lfsChanged][0]}) — the copy has their committed version`);
@@ -1795,6 +1926,8 @@ export class AgentTasks implements vscode.Disposable {
     }
     const tree = (await git(repo, ['write-tree'], env, T)).trim();
     const commit = (await git(repo, ['commit-tree', tree, '-p', head, '-m', 'agent task base (HEAD + uncommitted changes)'], env, T)).trim();
+    await retainCommit(repo, ref, commit);
+    fs.rmSync(index, { force: true });
     return { commit, note: notes.length ? `Left out of the worker's copy: ${notes.join('; ')}.` : undefined, copied };
   }
 
@@ -1806,8 +1939,12 @@ export class AgentTasks implements vscode.Disposable {
   async start(
     worker: string,
     task: string,
-    opts: { context?: string; after?: string; include?: string[]; minutes?: number; maxTurns?: number; role?: string; effort?: Effort; explicitEffort?: Effort; team?: boolean; consented?: boolean; tried?: string[]; handedOffFrom?: string; handoffNote?: string; lineReason?: LineReason; checks?: boolean; checkConfig?: CheckConfig; review?: boolean; waitUntil?: number; waitReason?: string; routeWorker?: string } = {}
+    opts: StartOptions = {}
   ): Promise<{ id: string; queued: boolean; note?: string; waitUntil?: number; waitReason?: string; briefing?: BriefingSummary }> {
+    if (opts.id && this.tasks.has(opts.id)) {
+      const t = this.tasks.get(opts.id)!;
+      return { id: t.id, queued: t.status === 'queued', briefing: t.briefing, ...this.resetWait(t) };
+    }
     const predecessor = opts.handedOffFrom ? this.tasks.get(opts.handedOffFrom) : undefined;
     const existing = () => {
       if (!predecessor || !this.linkSuccessor(predecessor)) return undefined;
@@ -1829,27 +1966,40 @@ export class AgentTasks implements vscode.Disposable {
         else if (choice !== 'Allow this task') throw new Error("The user didn't allow team mode for this task. Start it without team, or ask them first.");
       }
     }
-    const { context, after, include = [] } = opts;
+    const { context, include = [] } = opts;
+    const after = this.afterIds(opts.after).length ? opts.after : undefined;
     const bound = (v: number | undefined, l: { default: number; min: number; max: number }) =>
       Math.round(Math.min(Math.max(Number.isFinite(v) ? v! : l.default, l.min), l.max));
     const initialSpec = await this.spec(worker);
+    if (opts.id && this.tasks.has(opts.id)) return { id: opts.id, queued: this.tasks.get(opts.id)!.status === 'queued' };
     const recovered = existing();
     if (recovered) return recovered;
-    if (!initialSpec) throw new Error(`"${worker}" is not enabled for agent tasks.`);
+    if (!initialSpec) throw new TaskStartValidationError(`"${worker}" is not enabled for agent tasks.`);
     if (after && include.length) throw new Error('`include` is for tasks that start from the repo; a chained task has what the task before it had.');
-    let pred: Task | undefined;
-    if (after) {
-      pred = this.tasks.get(after);
-      if (!pred) throw new Error(this.unknownId(after));
-      if (opts.handedOffFrom && pred.cancelling) throw new Error(`Task ${after}'s continuation was cancelled by the lead.`);
-      if ((pred.status === 'failed' || pred.status === 'cancelled') && !pred.result) throw new Error(`Task ${after} ${pred.status} before it changed anything — nothing to build on.`);
-    }
-    const id = `t${Date.now().toString(36)}${crypto.randomBytes(2).toString('hex')}`;
+    const ids = this.afterIds(after);
+    const maxAfter = 6;
+    if (Array.isArray(after) && (ids.length < 1 || ids.length > maxAfter || new Set(ids).size !== ids.length)) throw new Error(`after needs 1–${maxAfter} different task ids.`);
+    const predecessors = ids.map((id) => {
+      const p = this.tasks.get(id);
+      if (!p) throw new Error(this.unknownId(id));
+      if (opts.handedOffFrom && p.cancelling) throw new Error(`Task ${id}'s continuation was cancelled by the lead.`);
+      const tail = this.latest(p);
+      if ((tail.status === 'failed' || tail.status === 'cancelled') && !tail.result) throw new Error(`Task ${id} ${tail.status} before it changed anything — nothing to build on.`);
+      return p;
+    });
+    const pred = predecessors[0];
+    if (predecessors.some((p) => p.repo !== pred.repo)) throw new Error('All predecessors must use the same repository.');
+    const id = opts.id ?? `t${Date.now().toString(36)}${crypto.randomBytes(2).toString('hex')}`;
     const dir = path.join(this.root(), id);
     fs.mkdirSync(path.join(dir, 'config'), { recursive: true, mode: 0o700 });
-    const repo = pred ? pred.repo : await workspaceRepoRoot();
+    const repo = opts.repo ?? (pred ? pred.repo : await workspaceRepoRoot());
+    if (pred && pred.repo !== repo) throw new Error('All predecessors must use the same repository.');
     const t: Task = {
-      id, owner: this.owner, worker, task, context, after, status: 'queued', dir, repo, base: '', worktree: path.join(dir, 'worktree'),
+      id, owner: this.owner, worker, task, context, after,
+      resolves: opts.resolves ?? predecessor?.resolves, planId: opts.planId ?? predecessor?.planId,
+      planKey: opts.planKey ?? predecessor?.planKey, planKind: opts.planKind ?? predecessor?.planKind,
+      overlay: opts.overlay, conflictNote: opts.conflictNote, conflictedFiles: opts.conflictedFiles ?? predecessor?.conflictedFiles,
+      status: 'queued', dir, repo, base: '', worktree: path.join(dir, 'worktree'),
       started: Date.now(), launched: null, turns: 0, toolUses: 0, written: new Set(), waiters: [],
       minutes: bound(opts.minutes, TASK_LIMITS.minutes), maxTurns: bound(opts.maxTurns, TASK_LIMITS.turns),
       waitUntil: opts.waitUntil, waitReason: opts.waitReason, resetWaits: opts.waitUntil ? 1 : 0, routeWorker: opts.routeWorker,
@@ -1861,7 +2011,10 @@ export class AgentTasks implements vscode.Disposable {
     };
     const notes: string[] = [];
     const refused: string[] = [];
-    if (!pred) {
+    if (opts.base) {
+      t.base = opts.base;
+      t.snapshotNote = opts.snapshotNote;
+    } else if (!pred) {
       // Asked for by name, plus files the task names by absolute path (often gitignored scratch).
       const wanted = new Set<string>();
       for (const entry of include) {
@@ -1883,6 +2036,8 @@ export class AgentTasks implements vscode.Disposable {
     } else {
       t.snapshotNote = pred.snapshotNote;
     }
+    if (t.base) await retainCommit(repo, `refs/cppo/tasks/${id}/base`, t.base);
+    if (t.overlay) await retainCommit(repo, `refs/cppo/tasks/${id}/overlay`, t.overlay);
     this.tasks.set(id, t);
     this.prepareBriefing(t);
     this.save(t);
@@ -1922,24 +2077,40 @@ export class AgentTasks implements vscode.Disposable {
         t.resetTimer = undefined;
         this.save(t);
       }
-      let pred = t.after ? this.tasks.get(t.after) : undefined;
-      if (pred && t.handedOffFrom !== pred.id) {
-        pred = this.latest(pred);
-        t.after = pred.id;
-        if (pred.handoffPending) continue;
-      }
-      // A predecessor stopped at a limit still has its changes (result): build on them.
-      if (pred && (pred.status === 'failed' || pred.status === 'cancelled') && !pred.result) {
-        t.status = 'failed';
-        t.error = `its predecessor ${pred.id} ${pred.status}`;
+      const preds = this.afterIds(t.after).map((id) => this.tasks.get(id)).filter((p): p is Task => !!p)
+        .map((p) => t.handedOffFrom === p.id ? p : this.latest(p));
+      if (preds.some((p) => p.status === 'running' || p.status === 'queued' ||
+        (p.id !== t.handedOffFrom && (p.handoffPending || p.checkFixPending || p.outcomePending)))) continue;
+      // A plan step builds only on finished steps; a chain may build on a run stopped with partial changes.
+      const failed = preds.find((p) => (t.planId || !p.result) && (p.status === 'failed' || p.status === 'cancelled'));
+      if (failed) {
+        t.status = t.planId ? 'cancelled' : 'failed';
+        t.error = `its predecessor ${failed.id} ${failed.status}`;
         t.ended = Date.now();
         this.recordFinal(t);
         this.save(t);
         for (const w of t.waiters.splice(0)) w();
         continue;
       }
-      if (pred && (pred.status === 'running' || pred.status === 'queued')) continue;
-      if (pred) t.base = pred.result ?? pred.base;
+      if (preds.length && !t.base) {
+        t.after = Array.isArray(t.after) ? preds.map((p) => p.id) : preds[0].id;
+        if (preds.length === 1) t.base = preds[0].result ?? preds[0].base;
+        else {
+          try {
+            const merged = await mergeCommits(t.repo, preds.map((p) => p.result ?? p.base), `refs/cppo/tasks/${t.id}/base`);
+            t.base = merged.commit;
+            t.conflictedFiles = [...new Set([...(t.conflictedFiles ?? []), ...merged.conflicts])];
+            if (merged.conflicts.length) t.conflictNote = `Your starting files contain merge conflicts between tasks ${preds.map((p) => p.id).join(' and ')} in: ${merged.conflicts.join(', ')}; resolve them first, keeping both intents.`;
+          } catch (err) {
+            t.status = 'failed'; t.error = (err as Error).message; t.ended = Date.now();
+            this.save(t); this.recordFinal(t);
+            for (const w of t.waiters.splice(0)) w();
+            continue;
+          }
+        }
+        await retainCommit(t.repo, `refs/cppo/tasks/${t.id}/base`, t.base);
+        this.save(t);
+      }
       if ([...this.tasks.values()].filter((x) => x.status === 'running').length >= maxRunningTasks()) continue;
       try {
         // Only tasks returning from a reset wait re-run their original routing request.
@@ -2012,6 +2183,20 @@ export class AgentTasks implements vscode.Disposable {
     return t.status === 'queued' && t.waitUntil ? `waiting for a reset until ${resetTime(t.waitUntil)}` : '';
   }
 
+  private async prepareWorktree(t: Task): Promise<void> {
+    // LFS files stay pointers: a checkout must not copy their content (10,861 of them in one repo).
+    await git(t.repo, ['worktree', 'add', '--detach', t.worktree, t.base], { GIT_LFS_SKIP_SMUDGE: '1' }, { timeoutMs: SNAPSHOT_GIT_TIMEOUT_MS });
+    if (t.overlay) {
+      // Use only the scratch worktree's index; leave the overlay uncommitted.
+      await git(t.worktree, ['read-tree', '--reset', '-u', t.overlay]);
+      await git(t.worktree, ['read-tree', t.base]);
+      const files = (await git(t.repo, ['diff', '--name-only', '-z', t.base, t.overlay])).split('\0').filter(Boolean);
+      files.forEach((file) => t.written.add(file));
+    }
+    t.links = await linkDependencies(t.repo, t.worktree);
+    if (t.links.length) log(`agent task ${t.id}: linked ${t.links.join(', ')} from the repo`);
+  }
+
   private async launch(t: Task): Promise<void> {
     const spec = await this.spec(t.worker);
     if (!spec) throw new Error(`"${t.worker}" is no longer enabled for agent tasks.`);
@@ -2019,10 +2204,7 @@ export class AgentTasks implements vscode.Disposable {
     t.runner = spec.runner === 'google' && spec.google ? 'google' : spec.runner === 'codex' && spec.codex ? 'codex' : 'claude';
     t.model = spec.runModel;
     t.effort = clampEffort(t.explicitEffort ?? t.effort, spec.efforts) as Effort | undefined;
-    // LFS files stay pointers: a checkout must not copy their content (10,861 of them in one repo).
-    await git(t.repo, ['worktree', 'add', '--detach', t.worktree, t.base], { GIT_LFS_SKIP_SMUDGE: '1' }, { timeoutMs: SNAPSHOT_GIT_TIMEOUT_MS });
-    t.links = await linkDependencies(t.repo, t.worktree);
-    if (t.links.length) log(`agent task ${t.id}: linked ${t.links.join(', ')} from the repo`);
+    await this.prepareWorktree(t);
     // Workers can consult: the workers server with the restricted token (delegate, list_workers, provider_usage).
     // Known limitation, accepted: a run re-adopted after a host restart may hold a consult connection whose
     // URL/token (baked into its run config) belonged to the OLD host's server — the new host's server has a new
@@ -2087,7 +2269,7 @@ export class AgentTasks implements vscode.Disposable {
       (t.snapshotNote ? ` ${t.snapshotNote}` : '') +
       ` You have ${t.minutes} minutes and ${t.maxTurns} ${t.runner === 'codex' || t.runner === 'google' ? 'steps' : 'turns'}. Your changes so far are kept if you run out, ` +
       'but your report is not: if you might, stop in time and report what is done and what is left.' +
-      continuation(t.after ? this.tasks.get(t.after) : undefined, t) +
+      this.continuation(t) +
       (t.role === '2d-art' && t.runner === 'google'
         ? " Generate each image with your image generation tool. The image tool saves its files in its own folder, outside this worktree, and you can't copy them — they are collected for you afterwards: give each image a descriptive name and list the names (and what each shows) in your report."
         : t.role === '2d-art'
@@ -2095,7 +2277,7 @@ export class AgentTasks implements vscode.Disposable {
           'the path the task gives, else under assets/generated/ — and list the paths in your report.'
         : '') +
       (briefing ? `\n\nThis is background from the user's project; follow its conventions, and let the task text win on conflict.\n<project_briefing>\n${briefing}\n</project_briefing>` : '') +
-      `\n\n<task>\n${local(t.task)}\n</task>` +
+      `\n\n<task>\n${t.conflictNote ? local(t.conflictNote) + '\n\n' : ''}${local(t.task)}\n</task>` +
       (t.context ? `\n\n<context>\n${local(t.context)}\n</context>` : '');
     // The run is detached (its own session) with its stream going straight into
     // log.jsonl — no pipe that a host exit would break — and wrapped in a hard
@@ -2737,6 +2919,7 @@ export class AgentTasks implements vscode.Disposable {
         await git(t.repo, ['apply', '--cached', '--binary', t.patchFile], env);
         const tree = (await git(t.repo, ['write-tree'], env)).trim();
         t.result = (await git(t.repo, ['commit-tree', tree, '-p', t.base, '-m', `agent task ${t.id} result`], env)).trim();
+        await retainCommit(t.repo, `refs/cppo/tasks/${t.id}/result`, t.result);
         fs.rmSync(index, { force: true });
       } else {
         t.result = t.base;
@@ -2744,6 +2927,7 @@ export class AgentTasks implements vscode.Disposable {
     } catch (err) {
       t.error = t.error ?? `collecting changes failed: ${(err as Error).message}`;
     }
+    if (t.result) await retainCommit(t.repo, `refs/cppo/tasks/${t.id}/result`, t.result);
     if (t.denied?.length) {
       if (t.files?.length === 0 && !t.report?.trim() && !t.error) t.error = "Google AI tried an action it isn't allowed to and changed nothing";
       t.report = `${t.report ?? ''}\n\n**Incomplete work notice:** Google AI was refused ${t.denied.length} action(s) it tried (${t.denied.map(describeDenied).join(', ')}): the work may be incomplete.`;
@@ -3077,6 +3261,15 @@ export class AgentTasks implements vscode.Disposable {
   }
 
   cancel(id: string): string {
+    const p = this.plans.get(id);
+    if (p) {
+      if (this.planFinished(p) && !this.planTasks(p).some((t) => this.taskBusy(t))) return `Plan ${id} already ${p.status}.`;
+      p.status = 'cancelled'; p.ended = Date.now(); this.savePlan(p);
+      const child = this.planCheckChildren.get(id);
+      if (child?.pid) killSession(child.pid, 'SIGKILL');
+      for (const t of this.planTasks(p)) if (this.taskBusy(t)) this.cancel(t.id);
+      return `Cancelled plan ${id}; its collected changes are kept.`;
+    }
     const original = this.tasks.get(id);
     const t = original && this.latest(original);
     if (!t) return `No task ${id}.`;
@@ -3214,15 +3407,93 @@ export class AgentTasks implements vscode.Disposable {
 
   /** The chain ending at `t`, oldest first. */
   private chain(t: Task): Task[] {
-    const out: Task[] = [t];
-    let cur = t;
-    while (cur.after) {
-      const prev = this.tasks.get(cur.after);
-      if (!prev) break;
-      out.unshift(prev);
-      cur = prev;
-    }
+    const out: Task[] = [];
+    const seen = new Set<string>();
+    const visit = (part: Task) => {
+      if (seen.has(part.id)) return;
+      seen.add(part.id);
+      for (const id of this.afterIds(part.after)) {
+        const prev = this.tasks.get(id);
+        if (prev) visit(prev);
+      }
+      out.push(part);
+    };
+    visit(t);
     return out;
+  }
+
+  private rootBases(parts: Task[]): string[] {
+    // A part whose predecessors aren't in the line (none, or their records were pruned) starts from its own base.
+    const ids = new Set(parts.map((part) => part.id));
+    return [...new Set(parts.filter((part) => !this.afterIds(part.after).some((id) => ids.has(id))).map((part) => part.base))];
+  }
+
+  private async includedBase(target: ApplyTarget, included: Set<string>, ref: string): Promise<{ commit: string; conflicts: string[] }> {
+    // Keep applied ancestors when finding roots; their results also belong in the base.
+    const roots = target.plan ? [target.plan.base] : this.rootBases(target.parts);
+    const base = await mergeCommits(target.repo, roots, `${ref}/roots/${target.id}`);
+    const present = target.parts.filter((part) => included.has(part.id));
+    const ancestors = new Set(present.flatMap((part) => this.chain(part).filter((prev) => prev.id !== part.id).map((prev) => prev.id)));
+    const maximal = present.filter((part) => !ancestors.has(part.id));
+    const merged = await mergeCommits(target.repo, [base.commit, ...maximal.map((part) => part.result!)], `${ref}/base/${target.id}`);
+    return { commit: merged.commit, conflicts: [...new Set([...base.conflicts, ...merged.conflicts])] };
+  }
+
+  private continuation(t: Task): string {
+    const preds = this.afterIds(t.after).map((id) => this.tasks.get(id)).filter((p): p is Task => !!p);
+    if (preds.length === 1) return continuation(preds[0], t);
+    return preds.filter((p) => p.status !== 'done').map((p) =>
+      `\nPredecessor ${p.id} (${p.worker}) stopped before finishing (${p.error ?? p.status}); its changes so far are in this copy.\n` +
+      (p.lastText ? `Last message: ${clip(p.lastText, 1000)}\n` : '')).join('');
+  }
+
+  private readonly applyCheckJobs = new Map<string, ApplyCheckJob>();
+
+  private stopApplyCheck(job: ApplyCheckJob): void {
+    job.cancelled = true;
+    if (job.child?.pid) killSession(job.child.pid, 'SIGKILL');
+  }
+
+  private async combinedChecks(repo: string, ids: string[], result: string, dir: string, ref: string, config: CheckConfig): Promise<ApplyCheckJob> {
+    const key = [...ids].sort().join(',');
+    const tree = (await git(repo, ['rev-parse', `${result}^{tree}`])).trim();
+    let job = this.applyCheckJobs.get(repo);
+    let previous: ApplyCheckJob | undefined;
+    if (job && (job.ids !== key || job.tree !== tree || job.command !== config.command)) {
+      this.stopApplyCheck(job);
+      previous = job;
+      job = undefined;
+    }
+    if (!job) {
+      const checkDir = fs.mkdtempSync(path.join(dir, 'combined-'));
+      await retainCommit(repo, `${ref}-checks/${path.basename(checkDir)}`, result);
+      job = { ids: key, tree, result, command: config.command, started: Date.now(), cancelled: false, done: Promise.resolve() };
+      const running = job;
+      this.applyCheckJobs.set(repo, running);
+      // Replacement cleanup is part of the job, so it cannot hold the apply queue past the wait limit.
+      running.done = (previous?.done ?? Promise.resolve()).then(() => runTaskChecks({ id: key, repo, result, dir: checkDir,
+        cacheRoot: path.join(workingRoot(), 'check-cache'), command: config.command,
+        timeoutMs: config.minutes * 60_000, round: 0,
+        cancelled: () => running.cancelled || this.disposed,
+        onSpawn: (child) => {
+          running.child = child;
+          if (running.cancelled || this.disposed) this.stopApplyCheck(running);
+        },
+      })).then((verdict) => { running.verdict = verdict; }).catch((err) => {
+        running.verdict = { command: config.command, passed: false, exitCode: null, timedOut: false,
+          ms: Date.now() - running.started, round: 0, tail: (err as Error).message, error: (err as Error).message };
+      }).finally(() => {
+        running.child = undefined;
+        try { fs.rmSync(checkDir, { recursive: true, force: true }); }
+        catch (err) { log(`agent apply checks: cleanup failed — ${err}`); }
+      });
+    }
+    let timer: NodeJS.Timeout | undefined;
+    try { await Promise.race([job.done, new Promise<void>((resolve) => { timer = setTimeout(resolve, 200_000); })]); }
+    finally { if (timer) clearTimeout(timer); }
+    // Deliver a failed verdict once, then allow a retry of the same tree and command.
+    if (job.verdict && !job.verdict.passed && this.applyCheckJobs.get(repo) === job) this.applyCheckJobs.delete(repo);
+    return job;
   }
 
   /**
@@ -3231,52 +3502,579 @@ export class AgentTasks implements vscode.Disposable {
    * isn't applied yet comes along — its own diff alone builds on changes the
    * tree doesn't have.
    */
-  async apply(id: string, acceptReview = false): Promise<{ text: string; isError?: boolean }> {
-    const original = this.tasks.get(id);
-    const t = original && this.latest(original);
-    if (!t) return { text: this.unknownId(id), isError: true };
-    if (t.status === 'running' || t.status === 'queued' || t.handoffPending) return { text: `Task ${id} is ${t.handoffPending ? 'handing off' : t.status}; wait for it to end first.`, isError: true };
-    if (!t.result) return { text: `Task ${id} ${t.status} before it changed anything.`, isError: true };
-    if (t.applied) return { text: `Task ${id} was already applied.`, isError: true };
-    const chain = this.chain(t);
-    const lastApplied = chain.map((x) => Boolean(x.applied)).lastIndexOf(true);
-    const pending = chain.slice(lastApplied + 1);
-    const held = pending.find((part) => part.review?.mode === 'hold' && part.review.verdict === 'issues');
-    if (held && !acceptReview) return { text: `Task ${held.id}: ${REVIEW_HOLD}`, isError: true };
-    // A run stopped at a limit counts: its changes were collected (result) and the lead reviewed them.
-    const notDone = pending.find((x) => !x.result);
-    if (notDone) return { text: `Task ${notDone.id} in this chain is ${notDone.status} with no changes collected; it can't be applied.`, isError: true };
-    const from = lastApplied >= 0 ? chain[lastApplied].result! : chain[0].base;
-    const patch = await git(t.repo, ['diff', '--binary', from, t.result!]);
-    if (!patch.trim()) {
-      pending.forEach((x) => {
-        x.applied = true;
-        this.recordApplied(x);
-        this.save(x);
-      });
-      return { text: `Nothing to apply: ${pending.map((x) => x.id).join(', ')} changed no files.` };
+  private applying: Promise<unknown> = Promise.resolve();
+
+  apply(id: string | string[], acceptReview = false, resolve = false, checks = true): Promise<{ text: string; isError?: boolean }> {
+    const run = this.applying.catch(() => undefined).then(() => this.applyNow(id, acceptReview, resolve, checks));
+    this.applying = run;
+    return run;
+  }
+
+  private async applyNow(id: string | string[], acceptReview: boolean, resolve: boolean, checks: boolean): Promise<{ text: string; isError?: boolean }> {
+    const combined = Array.isArray(id);
+    const ids = typeof id === 'string' ? [id] : id;
+    if (!ids.length || ids.some((key) => typeof key !== 'string' || !key) || new Set(ids).size !== ids.length) return { text: 'Pass task_id or a nonempty list of different task_ids.', isError: true };
+    const targets: ApplyTarget[] = [];
+    for (const key of ids) {
+      const p = this.plans.get(key);
+      if (p) {
+        if (p.status !== 'done' || this.planTasks(p).some((t) => this.taskBusy(t)) || !p.result) return { text: `Plan ${key} is ${p.status}; wait for it to finish first.`, isError: true };
+        if (p.applied) return { text: `Plan ${key} was already applied.`, isError: true };
+        targets.push({ id: key, repo: p.repo, base: p.base, result: p.result, parts: this.currentPlanTasks(p), plan: p });
+        continue;
+      }
+      const original = this.tasks.get(key);
+      const t = original && this.latest(original);
+      if (!t) return { text: this.unknownId(key), isError: true };
+      const parts = this.chain(t);
+      const active = parts.find((part) => part.status === 'running' || part.status === 'queued' || part.handoffPending || part.outcomePending);
+      if (active) return { text: `Task ${active.id} is still running; wait for it to end first.`, isError: true };
+      if (!t.result) return { text: `Task ${key} ${t.status} before it changed anything.`, isError: true };
+      if (t.applied) return { text: `Task ${key} was already applied.`, isError: true };
+      const missing = parts.find((part) => !part.result);
+      if (missing) return { text: `Task ${missing.id} has no collected result; it can't be applied.`, isError: true };
+      targets.push({ id: key, repo: t.repo, base: parts[0].base, result: t.result, parts });
     }
-    const file = path.join(t.dir, pending.length > 1 ? 'chain.patch' : 'apply.patch');
-    fs.writeFileSync(file, patch, { mode: 0o600 });
-    try {
-      await git(t.repo, ['apply', '--check', '--whitespace=nowarn', file]);
-    } catch (err) {
-      return {
-        text: `The changes no longer apply cleanly (the files changed since the task started): ${(err as Error).message}\nThe patch is at ${file}.`,
-        isError: true,
-      };
+    const repo = targets[0].repo;
+    if (targets.some((target) => target.repo !== repo)) return { text: 'All tasks must use the same repository.', isError: true };
+    if (combined || targets.some((target) => target.plan)) await requireMergeTree(repo);
+    const parts = [...new Map(targets.flatMap((target) => target.parts).map((part) => [part.id, part])).values()].filter((part) => !part.applied);
+    const held = parts.find((part) => part.review?.mode === 'hold' && part.review.verdict === 'issues');
+    const heldPlan = targets.find((target) => target.plan?.review?.mode === 'hold' && target.plan.review.verdict === 'issues');
+    if (!acceptReview && (held || heldPlan)) return { text: `${heldPlan ? 'Plan ' + heldPlan.id : 'Task ' + held!.id}: ${REVIEW_HOLD}`, isError: true };
+    const first = targets[0];
+    const dir = first.plan ? this.planDir(first.plan) : this.tasks.get(first.id)!.dir;
+    const ref = first.plan ? `refs/cppo/plans/${first.id}/apply` : `refs/cppo/tasks/${first.id}/apply`;
+    for (const target of targets) {
+      const unresolved = await conflictMarkers(repo, target.result,
+        [...(target.plan?.conflictedFiles ?? []), ...target.parts.flatMap((part) => part.conflictedFiles ?? [])]);
+      if (unresolved.length) return { text: `Unresolved conflict markers in ${target.id}: ${unresolved.join(', ')}; nothing applied.`, isError: true };
     }
-    await git(t.repo, ['apply', '--whitespace=nowarn', file]);
-    pending.forEach((x) => {
-      x.applied = true;
-      this.recordApplied(x);
-      this.save(x);
-    });
-    const files = (await git(t.repo, ['diff', '--name-only', from, t.result!])).trim().split('\n').filter(Boolean);
-    log(`agent task ${id}: applied to ${t.repo} (${pending.map((x) => x.id).join(' → ')}, ${files.length} files)`);
-    return {
-      text: `Applied ${pending.length > 1 ? `the chain ${pending.map((x) => x.id).join(' → ')}` : `task ${id}`} to the working tree (not staged): ${files.join(', ')}.`,
+    const file = path.join(dir, 'apply.patch');
+    let patch = '';
+    let usedMerge = combined;
+    let snapshot: string | undefined;
+    let result = first.result;
+    let conflictText = '';
+    const conflictedFiles = new Set<string>();
+    const conflictReply = () => ({ text: `The merge has conflicts; nothing applied.\n${conflictText}pass resolve: true to have a worker merge it onto your current files`, isError: true });
+    const included = new Set(targets.flatMap((target) => target.parts).filter((part) => part.applied).map((part) => part.id));
+    const baseFor = async (target: ApplyTarget) => {
+      const base = await this.includedBase(target, included, ref);
+      target.base = base.commit;
+      if (base.conflicts.length) {
+        base.conflicts.forEach((file) => conflictedFiles.add(file));
+        conflictText += `${target.id}: starting snapshots or included ancestors conflict in ${base.conflicts.join(', ')}\n`;
+      }
+      return base.conflicts.length > 0;
     };
+    // Keep the established exact-patch path for one task or plan.
+    if (!usedMerge) {
+      if (await baseFor(first)) {
+        if (!resolve) return conflictReply();
+        usedMerge = true;
+      }
+      patch = await git(repo, ['diff', '--binary', first.base, result]);
+      fs.writeFileSync(file, patch, { mode: 0o600 });
+      if (patch.trim()) {
+        try { await git(repo, ['apply', '--check', '--whitespace=nowarn', file]); }
+        catch { usedMerge = true; }
+      }
+    }
+    if (usedMerge) {
+      await requireMergeTree(repo);
+      const snapDir = fs.mkdtempSync(path.join(dir, 'apply-'));
+      try { snapshot = (await this.snapshot(repo, snapDir, [], ref + '-current')).commit; }
+      finally { fs.rmSync(snapDir, { recursive: true, force: true }); }
+      result = snapshot;
+      for (const target of targets) {
+        if (combined && await baseFor(target) && !resolve) return conflictReply();
+        const merged = await mergeTree(repo, result, target.result, target.base, ref);
+        merged.conflicts.forEach((file) => conflictedFiles.add(file));
+        if (merged.conflicts.length) conflictText += `${target.id}: ${merged.conflicts.join(', ')}\n`;
+        result = await treeCommit(repo, merged.tree, [result, target.result], ref + '-merged', 'agent task combined apply');
+        target.parts.forEach((part) => included.add(part.id));
+      }
+      if (conflictText) {
+        if (resolve) return this.resolveApply(ids, targets, snapshot, result, conflictText, [...conflictedFiles]);
+        return conflictReply();
+      }
+      patch = await git(repo, ['diff', '--binary', snapshot, result]);
+      fs.writeFileSync(file, patch, { mode: 0o600 });
+    }
+    if ((combined || first.plan) && checks && this.checkSettings(repo).command) {
+      const config = this.checkSettings(repo);
+      const checkDir = fs.mkdtempSync(path.join(dir, 'apply-'));
+      try {
+        if (!usedMerge) {
+          snapshot = (await this.snapshot(repo, checkDir, [], ref + '-current')).commit;
+          const env = { GIT_INDEX_FILE: path.join(checkDir, 'apply-index') };
+          await git(repo, ['read-tree', snapshot], env);
+          if (patch.trim()) await git(repo, ['apply', '--cached', '--binary', file], env);
+          const tree = (await git(repo, ['write-tree'], env)).trim();
+          result = await treeCommit(repo, tree, [snapshot, first.result], ref + '-merged', 'agent plan combined apply');
+        }
+      } finally { fs.rmSync(checkDir, { recursive: true, force: true }); }
+      const currentTree = (await git(repo, ['rev-parse', `${snapshot}^{tree}`])).trim();
+      const planChecked = targets.length === 1 && first.plan?.checks?.passed && first.plan.checks.command === config.command &&
+        currentTree === (await git(repo, ['rev-parse', `${first.base}^{tree}`])).trim();
+      if (!planChecked) {
+        const job = await this.combinedChecks(repo, ids, result, dir, ref, config);
+        if (this.disposed || job.cancelled) return { text: 'Combined checks stopped; nothing applied. Call apply_task_changes again.', isError: true };
+        if (!job.verdict) return { text: `Checking the combined result (\`${config.command}\`, ${Math.floor((Date.now() - job.started) / 1000)} s so far); call apply_task_changes again with the same arguments to apply when it passes.` };
+        if (!job.verdict.passed) {
+          if (resolve) return this.resolveApply(ids, targets, snapshot!, result, `Combined checks failed: ${job.verdict.command}\n${job.verdict.tail}`);
+          return { text: `Combined checks failed; nothing applied.\n${job.verdict.tail}\nPass resolve: true to have a worker fix the combined result, or checks: false to apply anyway.`, isError: true };
+        }
+        const verifyDir = fs.mkdtempSync(path.join(dir, 'apply-'));
+        let latestTree: string;
+        try {
+          const latest = (await this.snapshot(repo, verifyDir, [], ref + '-current')).commit;
+          latestTree = (await git(repo, ['rev-parse', `${latest}^{tree}`])).trim();
+        } finally { fs.rmSync(verifyDir, { recursive: true, force: true }); }
+        if (latestTree !== currentTree) return { text: 'Your files changed during combined checks; nothing applied. Call apply_task_changes again with the same arguments to check the updated result.' };
+      }
+    }
+    if (patch.trim()) {
+      try {
+        await git(repo, ['apply', '--check', '--whitespace=nowarn', file]);
+        await git(repo, ['apply', '--whitespace=nowarn', file]);
+      } catch (err) {
+        return { text: `The changes no longer apply cleanly (the files changed since the task started): ${(err as Error).message}\nThe patch is at ${file}.`, isError: true };
+      }
+    }
+    this.markApplied(parts);
+    for (const target of targets) if (target.plan) { target.plan.applied = true; this.savePlan(target.plan); }
+    this.render();
+    if (!patch.trim()) return { text: `Nothing to apply: ${[...new Set([...ids, ...parts.map((part) => part.id)])].join(', ')} changed no files.${usedMerge ? ' Used a 3-way merge.' : ''}` };
+    const files = (await git(repo, ['diff', '--name-only', usedMerge ? snapshot! : first.base, usedMerge ? result : first.result])).trim().split('\n').filter(Boolean);
+    log(`agent task ${ids.join(', ')}: applied to ${repo} (${parts.map((part) => part.id).join(' → ')}, ${files.length} files)`);
+    return { text: `Applied ${ids.length > 1 ? 'tasks ' + ids.join(', ') : first.plan ? 'plan ' + first.id : parts.length > 1 ? 'the chain ' + parts.map((part) => part.id).join(' → ') : 'task ' + first.id} to the working tree (not staged): ${files.join(', ')}.${usedMerge ? ' Used a 3-way merge.' : ''}${(combined || first.plan) && checks && this.checkSettings(repo).command ? ' Combined checks passed.' : ''}` };
+  }
+
+  private markApplied(parts: Task[], seen = new Set<string>()): void {
+    for (const part of parts) {
+      if (seen.has(part.id)) continue;
+      seen.add(part.id);
+      if (!part.applied) { part.applied = true; this.recordApplied(part); this.save(part); }
+      for (const id of part.resolves ?? []) {
+        const p = this.plans.get(id);
+        if (p) { p.applied = true; this.savePlan(p); this.markApplied(this.currentPlanTasks(p), seen); }
+        const original = this.tasks.get(id);
+        if (original) this.markApplied(this.chain(this.latest(original)), seen);
+      }
+    }
+  }
+
+  private async resolveApply(ids: string[], targets: Array<{ id: string; repo: string; parts: Task[]; plan?: Plan }>, base: string, overlay: string, issue: string, conflictedFiles: string[] = []): Promise<{ text: string; isError?: boolean }> {
+    const parts = [...new Map(targets.flatMap((target) => target.parts).map((part) => [part.id, part])).values()];
+    const author = parts[parts.length - 1];
+    const task = 'Merge these tasks onto the user\'s current files; resolve every conflict marker keeping both sides\' intent; the user\'s side is their current files; build/verify as usual.\n\n' +
+      issue + '\n\n' + targets.map((target) => `Task ${target.id}:\n` + target.parts.map((part) => `${clip(part.task, 6000)}\nOriginal report (${part.worker}): ${clip(part.report ?? '(none)', 3000)}`).join('\n\n')).join('\n\n');
+    const next = await this.startRepair(clip(task, 90_000), author?.worker, { id: this.newTaskId(), repo: targets[0].repo, base, overlay, resolves: ids, conflictedFiles, lineReason: 'resolve', role: author?.role ?? 'implement' });
+    const t = this.tasks.get(next.id)!;
+    return { text: `${t.status === 'queued' ? 'Queued' : 'Started'} task ${next.id} on ${t.worker} to resolve ${ids.join(', ')}; nothing applied. Call wait_task with task_id "${next.id}".` };
+  }
+
+  private async startRepair(task: string, worker: string | undefined, opts: StartOptions): Promise<{ id: string }> {
+    if (!this.starter) throw new Error('The task router is not ready.');
+    // A disabled worker can be replaced through the normal implement role and its fallbacks.
+    if (worker) {
+      try { return await this.starter({ task, worker }, opts); }
+      catch (err) {
+        if (opts.id && this.tasks.has(opts.id)) return { id: opts.id };
+        log(`agent task repair: ${worker} unavailable — ${(err as Error).message}`);
+      }
+    }
+    return this.starter({ task, role: 'implement' }, opts);
+  }
+
+  private planFile(id: string): string { return path.join(this.root(), 'plans', `${id}.json`); }
+  private planDir(p: Plan): string { return path.join(this.root(), 'plans', p.id); }
+  private planCancelled(p: Plan): boolean { return p.status === 'cancelled'; }
+  private planFinished(p: Plan): boolean { return ['done', 'failed', 'cancelled'].includes(p.status); }
+
+  private savePlan(p: Plan): void {
+    fs.mkdirSync(this.planDir(p), { recursive: true, mode: 0o700 });
+    const tmp = this.planFile(p.id) + `.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(p), { mode: 0o600 });
+    fs.renameSync(tmp, this.planFile(p.id));
+    this.onDidChange.fire();
+  }
+
+  private savedPlans(): Plan[] {
+    const plans: Plan[] = [];
+    try {
+      for (const name of fs.readdirSync(path.join(this.root(), 'plans'))) {
+        if (!/^p[a-z0-9]+\.json$/.test(name)) continue;
+        try {
+          const p = JSON.parse(fs.readFileSync(path.join(this.root(), 'plans', name), 'utf8')) as Plan;
+          if (!Array.isArray(p.steps) || !Array.isArray(p.taskIds) || !p.base || !p.repo || p.id + '.json' !== name) continue;
+          plans.push(p);
+        } catch { /* unfinished or unrelated record */ }
+      }
+    } catch { /* no plans */ }
+    return plans;
+  }
+
+  private restorePlans(): void {
+    for (const p of this.savedPlans()) if (p.owner === this.owner) this.plans.set(p.id, p);
+  }
+
+  async startPlan(args: { title?: string; context?: string; steps: unknown; review?: boolean }): Promise<{ id: string }> {
+    const steps = planSteps(args.steps);
+    await this.recovery;
+    if (!this.starter) throw new Error('The task router is not ready.');
+    const repo = await workspaceRepoRoot();
+    await requireMergeTree(repo);
+    const id = `p${Date.now().toString(36)}${crypto.randomBytes(2).toString('hex')}`;
+    const dir = path.join(this.root(), 'plans', id);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const mentioned = mentionedFiles(repo, [args.context, ...steps.flatMap((step) => [step.task, step.context])].filter(Boolean).join('\n'));
+    const snap = await this.snapshot(repo, dir, mentioned, `refs/cppo/plans/${id}/base`);
+    const p: Plan = { id, owner: this.owner, repo, title: args.title?.trim() || 'Agent plan', context: args.context,
+      steps, base: snap.commit, snapshotNote: snap.note, started: Date.now(), status: 'running', reviewEnabled: args.review !== false,
+      checkConfig: this.checkSettings(repo), fixRound: 0, notes: [snap.copied, snap.note].filter((note): note is string => !!note), taskIds: [] };
+    this.plans.set(id, p);
+    this.savePlan(p);
+    try { await this.advancePlan(p, true); }
+    catch (err) {
+      this.plans.delete(id);
+      try { await deleteRefs(repo, `refs/cppo/plans/${id}`); }
+      catch (cleanup) { log(`agent plan ${id}: removing rejected plan refs failed — ${cleanup}`); }
+      fs.rmSync(this.planFile(id), { force: true });
+      fs.rmSync(dir, { recursive: true, force: true });
+      throw err;
+    }
+    return { id };
+  }
+
+  private planTasks(p: Plan): Task[] {
+    return [...this.tasks.values()].filter((t) => t.planId === p.id);
+  }
+
+  private currentPlanTasks(p: Plan): Task[] {
+    const ids = [...p.steps.map((step) => step.taskId), ...(p.integrationTasks ?? this.planTasks(p).filter((t) => t.planKind !== 'step').map((t) => t.id))];
+    const parts = ids.flatMap((id) => {
+      const t = id && this.tasks.get(id);
+      return t ? this.chain(this.latest(t)) : [];
+    });
+    return [...new Map(parts.map((t) => [t.id, t])).values()];
+  }
+
+  private syncPlan(p: Plan): void {
+    for (const t of this.planTasks(p)) if (!p.taskIds.includes(t.id)) p.taskIds.push(t.id);
+    for (const step of p.steps) {
+      const t = step.taskId && this.tasks.get(step.taskId);
+      if (t) step.taskId = this.latest(t).id;
+    }
+    if (p.workTask) {
+      const t = this.tasks.get(p.workTask);
+      if (t) p.workTask = this.latest(t).id;
+    }
+    this.savePlan(p);
+  }
+
+  private advancePlans(): void {
+    if (!this.starter || this.disposed || this.restoring) return;
+    for (const p of this.plans.values()) if (!this.planFinished(p)) void this.advancePlan(p);
+  }
+
+  private advancePlan(p: Plan, initialStart = false): Promise<void> {
+    const existing = this.planRuns.get(p.id);
+    if (existing) { this.planDirty.add(p.id); return existing; }
+    const run = Promise.resolve().then(() => this.drivePlan(p, initialStart)).catch((err) => {
+      if (initialStart && err instanceof TaskStartValidationError && !this.planTasks(p).length) throw err;
+      if (this.planCancelled(p) || this.disposed) return;
+      p.status = 'failed'; p.ended = Date.now(); p.error = (err as Error).message;
+      this.savePlan(p);
+    }).finally(() => {
+      this.planRuns.delete(p.id);
+      if (this.planDirty.delete(p.id) && !this.planFinished(p) && !this.disposed) void this.advancePlan(p);
+    });
+    this.planRuns.set(p.id, run);
+    return run;
+  }
+
+  private taskBusy(t: Task): boolean {
+    return t.status === 'queued' || t.status === 'running' || !!t.handoffPending || !!t.checkFixPending || !!t.outcomePending;
+  }
+
+  private newTaskId(): string { return `t${Date.now().toString(36)}${crypto.randomBytes(3).toString('hex')}`; }
+
+  private async startPlanStep(p: Plan, step: PlanStep): Promise<void> {
+    if (!step.taskId) {
+      step.taskId = this.newTaskId();
+      p.taskIds.push(step.taskId);
+      this.savePlan(p); // Reserve the id before start() can launch or persist a process.
+    }
+    const predecessors = (step.after ?? []).map((key) => p.steps.find((s) => s.key === key)!.taskId!);
+    await this.starter!({ ...step, context: [p.context, step.context].filter(Boolean).join('\n\n') || undefined, review: false,
+      after: predecessors.length ? predecessors : undefined }, {
+      id: step.taskId, repo: p.repo, base: predecessors.length ? undefined : p.base, snapshotNote: p.snapshotNote,
+      planId: p.id, planKey: step.key, planKind: 'step', review: false,
+    });
+    // Cancellation can arrive while team consent or routing is waiting.
+    if (p.status === 'cancelled') this.cancel(step.taskId);
+  }
+
+  private async startPlanWork(p: Plan, kind: 'integration' | 'checks', task: string, base: string, worker?: string): Promise<void> {
+    if (!p.workTask) {
+      p.workTask = this.newTaskId(); p.workKind = kind;
+      (p.integrationTasks ??= []).push(p.workTask);
+      p.taskIds.push(p.workTask); this.savePlan(p);
+    }
+    await this.startRepair(task, worker, { id: p.workTask, repo: p.repo, base,
+      planId: p.id, planKind: kind, role: kind === 'checks' ? 'test-and-fix' : 'implement',
+      conflictedFiles: p.conflictedFiles,
+      lineReason: kind === 'checks' ? 'checks' : 'integration', checks: false, review: false, context: p.context ? clip(p.context, 24_000) : undefined });
+    if (p.status === 'cancelled') this.cancel(p.workTask);
+  }
+
+  private async drivePlan(p: Plan, initialStart = false): Promise<void> {
+    if (this.planFinished(p) || this.disposed || this.restoring || !this.starter) return;
+    if (p.supervisor && p.supervisor !== process.pid) {
+      try { process.kill(p.supervisor, 0); return; } catch { /* recover this window's plan */ }
+    }
+    p.supervisor = process.pid;
+    if (p.checkPid) { killSession(p.checkPid, 'SIGKILL'); p.checkPid = undefined; }
+    this.syncPlan(p);
+    // Launch in graph order; queued tasks use the ordinary slot and predecessor rules.
+    let progress = true;
+    let attempted = p.taskIds.length > 0 || p.steps.some((step) => !!step.error);
+    while (progress) {
+      progress = false;
+      for (const step of p.steps) {
+        if (this.planCancelled(p) || this.disposed) return;
+        if (step.error || (step.taskId && this.tasks.has(step.taskId))) continue;
+        if ((step.after ?? []).some((key) => {
+          const pred = p.steps.find((s) => s.key === key)!;
+          const t = pred.taskId && this.tasks.get(pred.taskId);
+          return !!pred.error || !t || (!this.taskBusy(this.latest(t)) && this.latest(t).status !== 'done');
+        })) continue;
+        const firstAttempt = !attempted;
+        attempted = true;
+        try { await this.startPlanStep(p, step); }
+        catch (err) {
+          if (initialStart && firstAttempt && err instanceof TaskStartValidationError) throw err;
+          step.error = (err as Error).message;
+          if (step.taskId && !this.tasks.has(step.taskId)) {
+            p.taskIds = p.taskIds.filter((id) => id !== step.taskId);
+            step.taskId = undefined;
+          }
+          this.savePlan(p);
+        }
+        progress = true;
+      }
+    }
+    this.syncPlan(p);
+    const tasks = p.steps.map((step) => step.taskId && this.tasks.get(step.taskId)).filter((t): t is Task => !!t);
+    const failures = p.steps.filter((step) => {
+      const t = step.taskId && this.tasks.get(step.taskId);
+      return step.error || (t && !this.taskBusy(t) && t.status !== 'done');
+    });
+    if (failures.length) {
+      p.error = failures.map((step) => `Step ${step.key}: ${step.error ?? `${this.tasks.get(step.taskId!)!.status}${this.tasks.get(step.taskId!)!.result ? ' before finishing' : ' without a result'}; retry it with retry_plan_step.`}`).join('\n');
+      const dependents = new Set(failures.map((step) => step.key));
+      let changed = true;
+      while (changed) {
+        changed = false;
+        for (const step of p.steps) if (!dependents.has(step.key) && step.after?.some((key) => dependents.has(key))) { dependents.add(step.key); changed = true; }
+      }
+      for (const step of p.steps) if (!failures.includes(step) && dependents.has(step.key)) {
+        if (step.taskId) this.cancel(step.taskId);
+        else step.error = 'Cancelled because a predecessor failed.';
+      }
+      if (!tasks.some((t) => this.taskBusy(t))) { p.status = 'failed'; p.ended = Date.now(); }
+      this.savePlan(p); return;
+    }
+    if (tasks.length !== p.steps.length || tasks.some((t) => this.taskBusy(t))) return;
+    const leaves = p.steps.filter((step) => !p.steps.some((other) => other.after?.includes(step.key)));
+    const leafTasks = leaves.map((step) => this.tasks.get(step.taskId!)!);
+    const last = [...leafTasks].sort((a, b) => (b.ended ?? 0) - (a.ended ?? 0))[0];
+    if (p.workTask) {
+      const t = this.tasks.get(p.workTask);
+      if (!t) {
+        // Recovery after reserving the id: recreate the same work from the persisted result.
+        if (p.workKind === 'checks') await this.startPlanWork(p, 'checks', this.planFixPrompt(p), p.result!, last?.worker);
+        else await this.startPlanWork(p, 'integration', this.planIntegrationPrompt(p), p.result!);
+        return;
+      }
+      if (this.taskBusy(t)) return;
+      if (t.result) {
+        const unresolved = await conflictMarkers(p.repo, t.result, p.conflictedFiles ?? []);
+        if (unresolved.length) throw new Error(`Unresolved conflict markers in plan ${p.id}: ${unresolved.join(', ')}.`);
+      }
+      if (!t.result || t.status !== 'done') throw new Error(`Plan ${p.workKind} task ${t.id} ${t.status}: ${t.error ?? 'did not finish'}`);
+      p.result = t.result;
+      await retainCommit(p.repo, `refs/cppo/plans/${p.id}/result`, p.result);
+      if (this.planCancelled(p) || this.disposed) return;
+      p.notes.push(`${p.workKind === 'checks' ? 'Check fix' : 'Integration'} by ${t.worker}: ${t.id}. ${clip(t.report ?? '', 1500)}`);
+      p.workTask = undefined; p.workKind = undefined; p.checks = undefined; p.status = 'checking';
+      this.savePlan(p);
+    }
+    if (!p.result) {
+      p.status = 'integrating'; this.savePlan(p);
+      const merged = await mergeCommits(p.repo, leafTasks.map((t) => t.result!), `refs/cppo/plans/${p.id}/integration`);
+      if (this.planCancelled(p) || this.disposed) return;
+      p.result = merged.commit;
+      p.conflictedFiles = [...new Set([...this.currentPlanTasks(p).flatMap((t) => t.conflictedFiles ?? []), ...merged.conflicts])];
+      await retainCommit(p.repo, `refs/cppo/plans/${p.id}/result`, p.result);
+      if (this.planCancelled(p) || this.disposed) return;
+      if (merged.conflicts.length) {
+        p.notes.push(`Merge conflicts in: ${merged.conflicts.join(', ')}.`);
+        p.workTask = this.newTaskId(); p.workKind = 'integration'; p.taskIds.push(p.workTask); (p.integrationTasks ??= []).push(p.workTask);
+        this.savePlan(p);
+        await this.startPlanWork(p, 'integration', this.planIntegrationPrompt(p), p.result);
+        return;
+      }
+      p.notes.push(`Integrated ${leaves.map((step) => step.key).join(', ')} cleanly.`);
+      p.status = 'checking'; this.savePlan(p);
+    }
+    const unresolved = await conflictMarkers(p.repo, p.result, p.conflictedFiles ?? []);
+    if (unresolved.length) throw new Error(`Unresolved conflict markers in plan ${p.id}: ${unresolved.join(', ')}.`);
+    if (p.checkConfig.command && !p.checks) {
+      p.status = 'checking'; this.savePlan(p);
+      p.checks = await runTaskChecks({ id: p.id, repo: p.repo, result: p.result, dir: this.planDir(p),
+        cacheRoot: path.join(workingRoot(), 'check-cache'), command: p.checkConfig.command,
+        timeoutMs: p.checkConfig.minutes * 60_000, round: p.fixRound,
+        cancelled: () => p.status === 'cancelled' || this.disposed,
+        onSpawn: (child) => {
+          this.planCheckChildren.set(p.id, child);
+          p.checkPid = child.pid; this.savePlan(p);
+          if ((p.status === 'cancelled' || this.disposed) && child.pid) killSession(child.pid, 'SIGKILL');
+        } });
+      this.planCheckChildren.delete(p.id);
+      p.checkPid = undefined;
+      if (this.planCancelled(p) || this.disposed) return;
+      this.savePlan(p);
+    }
+    if (p.checks && !p.checks.passed) {
+      if (!p.checks.error && p.fixRound < p.checkConfig.rounds) {
+        p.fixRound++;
+        await this.startPlanWork(p, 'checks', this.planFixPrompt(p), p.result, last?.worker);
+        return;
+      }
+      p.status = 'failed'; p.error = 'Plan checks failed.'; p.ended = Date.now(); this.savePlan(p); return;
+    }
+    const mode = this.reviewMode(p.repo);
+    if (p.reviewEnabled && mode !== 'off' && !p.review) {
+      p.status = 'reviewing'; this.savePlan(p);
+      const [stat, diff] = await Promise.all([
+        git(p.repo, ['diff', '--stat', p.base, p.result]), git(p.repo, ['diff', p.base, p.result]),
+      ]);
+      if (this.planCancelled(p) || this.disposed) return;
+      if (diff.trim()) {
+        const started = Date.now();
+        try {
+          const review = this.quota ? await this.quota.reviewChange({ worker: last.worker, task: p.title + '\n\n' + p.steps.map((step) => `${step.key}: ${step.task}`).join('\n'),
+            context: p.context, report: tasks.map((t) => `${t.id}: ${clip(t.report ?? '', 1500)}`).join('\n'),
+            checks: p.checks ? `${p.checks.command}: ${p.checks.passed ? 'passed' : 'failed'}` : undefined,
+            stat, diff, taskId: p.id }) : { error: 'No review worker is available.', notes: [] };
+          if (this.planCancelled(p) || this.disposed) return;
+          p.review = { mode, ms: Date.now() - started, at: Date.now(), ...review };
+        } catch (err) { p.review = { mode, ms: Date.now() - started, at: Date.now(), error: (err as Error).message }; }
+      }
+    }
+    if (this.planCancelled(p) || this.disposed) return;
+    p.status = 'done'; p.ended = Date.now(); this.savePlan(p);
+  }
+
+  private readonly planCheckChildren = new Map<string, ChildProcess>();
+
+  private planIntegrationPrompt(p: Plan): string {
+    return `Your starting files ARE the combined plan result, containing conflict markers in: ${(p.conflictedFiles ?? []).join(', ')}.\n` +
+      `Resolve every conflict marker keeping both sides’ intent; build/verify as usual. Integrate plan ${p.id}: ${p.title}.\n` +
+      p.notes.join('\n') + '\n\n' + p.steps.map((step) => {
+        const t = step.taskId && this.tasks.get(step.taskId);
+        return `${step.key} (${step.taskId}): ${clip(step.task, 4000)}\nReport: ${clip(t ? t.report ?? '(none)' : '(none)', 1500)}`;
+      }).join('\n\n');
+  }
+
+  private planFixPrompt(p: Plan): string {
+    return `Your starting files ARE the combined plan result.\nFix the cause of the failed combined checks for plan ${p.id}: ${p.title}. Keep every step’s intended change. Build/verify as usual.\n` +
+      p.steps.map((step) => `${step.key}: ${clip(step.task, 2000)}`).join('\n') +
+      `\n\nChecks: ${p.checks?.command}\n${p.checks?.tail ?? ''}`;
+  }
+
+  async retryPlanStep(id: string, key: string, changes: { task?: string; role?: string; worker?: string }): Promise<{ text: string; isError?: boolean }> {
+    const p = this.plans.get(id);
+    if (!p) return { text: `No plan ${id}.`, isError: true };
+    if (!this.planFinished(p) || p.applied) return { text: `Plan ${id} must be finished and unapplied before retrying a step.`, isError: true };
+    const step = p.steps.find((s) => s.key === key);
+    if (!step) return { text: `Plan ${id} has no step ${key}.`, isError: true };
+    const reset = new Set([key]);
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const s of p.steps) if (!reset.has(s.key) && s.after?.some((k) => reset.has(k))) { reset.add(s.key); changed = true; }
+    }
+    // A cancellation may still be collecting its result; wait before replacing its record.
+    if (this.planRuns.has(id) || this.planCheckChildren.has(id) || this.planTasks(p).some((t) => this.taskBusy(t))) return { text: `Plan ${id} still has work stopping; call wait_plan first.`, isError: true };
+    if (changes.task !== undefined) {
+      if (!changes.task.trim()) return { text: 'A replacement task must not be empty.', isError: true };
+      step.task = changes.task.trim();
+    }
+    if (changes.role) { step.role = changes.role; step.worker = undefined; }
+    else if (changes.worker) { step.worker = changes.worker; step.role = undefined; }
+    for (const s of p.steps) if (reset.has(s.key)) { s.taskId = undefined; s.error = undefined; }
+    p.status = 'running'; p.result = undefined; p.checks = undefined; p.review = undefined; p.workTask = undefined; p.workKind = undefined;
+    p.integrationTasks = []; p.conflictedFiles = undefined; p.fixRound = 0; p.ended = undefined; p.error = undefined; p.supervisor = undefined;
+    p.notes.push(`Retrying ${key} and its dependents.`); this.savePlan(p);
+    await this.advancePlan(p);
+    return { text: `Started plan ${id} again: ${p.status} — retrying ${key} and its dependents. Call wait_plan.` };
+  }
+
+  plansList(): Array<{ id: string; title: string; status: Plan['status']; done: number; total: number; applied: boolean }> {
+    return [...this.plans.values()].sort((a, b) => b.started - a.started).map((p) => ({ id: p.id, title: p.title,
+      status: p.status, done: p.steps.filter((s) => { const t = s.taskId && this.tasks.get(s.taskId); return s.error || (t && !this.taskBusy(t)); }).length,
+      total: p.steps.length, applied: !!p.applied }));
+  }
+
+  async waitPlan(id: string, seconds: number): Promise<{ text: string; isError?: boolean }> {
+    const p = this.plans.get(id);
+    if (!p) return { text: `No plan ${id}.`, isError: true };
+    const deadline = Date.now() + Math.min(240, Math.max(1, seconds)) * 1000;
+    while ((!this.planFinished(p) || this.planRuns.has(id) || this.planCheckChildren.has(id) || this.planTasks(p).some((t) => this.taskBusy(t))) && Date.now() < deadline) {
+      await new Promise<void>((resolve) => {
+        const sub = this.onDidChange.event(() => { clearTimeout(timer); sub.dispose(); resolve(); });
+        const timer = setTimeout(() => { sub.dispose(); resolve(); }, Math.min(1000, deadline - Date.now()));
+      });
+    }
+    const rows = p.steps.map((step) => {
+      const t = step.taskId && this.tasks.get(step.taskId);
+      return `${step.key} · ${step.taskId ?? 'pending'} · ${t ? t.worker : step.role ?? step.worker} · ${step.error ? `failed: ${step.error}` : t ? t.phase ?? t.status : this.planFinished(p) ? 'cancelled' : 'pending'} · ${t ? t.files?.length ?? 0 : 0} files${t && t.checks ? ` · checks ${t.checks.passed ? 'passed' : 'failed'}` : ''}`;
+    });
+    let diff = '';
+    if (this.planFinished(p) && p.result) {
+      const full = await git(p.repo, ['diff', '--binary', p.base, p.result]);
+      const file = path.join(this.planDir(p), 'changes.patch');
+      fs.writeFileSync(file, full, { mode: 0o600 });
+      diff = full.length > MAX_DIFF_IN_RESULT ? `${full.slice(0, MAX_DIFF_IN_RESULT)}\n… (truncated — full patch: ${file})` : full;
+    }
+    const reports = this.planFinished(p) ? p.steps.map((step) => {
+      const t = step.taskId && this.tasks.get(step.taskId);
+      return `${step.key} — ${t ? t.worker : step.role ?? step.worker}:\n${clip(t ? t.report ?? '(none)' : '(not started)', 1500)}`;
+    }).join('\n\n') : '';
+    const review = p.review ? this.reviewReport({ review: p.review } as Task) : '';
+    return { text: `Plan ${id}: ${p.status}${p.applied ? ' (applied)' : ''} — ${p.title}${p.error ? '\n' + p.error : ''}\n${rows.join('\n')}` +
+      (reports ? `\n\n${reports}` : '') + (p.notes.length ? `\n\nIntegration: ${p.notes.join('\n')}` : '') +
+      (p.checks ? `\n\nChecks ${p.checks.passed ? 'passed' : 'failed'}: ${p.checks.command} (round ${p.checks.round})${p.checks.passed ? '' : '\n' + p.checks.tail}` : '') +
+      (review ? '\n\n' + review : '') + (diff ? '\n\nCombined diff:\n' + diff : '') +
+      (!this.planFinished(p) ? `\nCall wait_plan with plan_id "${id}" again.` : ''), isError: p.status === 'failed' };
+  }
+
+  private planTranscript(p: Plan): string {
+    return [`# Plan ${p.id} · ${p.title}`, `**Phase:** ${p.status}${p.applied ? ' (applied)' : ''}`, p.error ?? '',
+      '## Steps', ...p.steps.map((step) => {
+        const t = step.taskId && this.tasks.get(step.taskId);
+        const link = step.taskId ? `[${step.taskId}](command:cppo.showAgentTaskTranscript?${encodeURIComponent(JSON.stringify([step.taskId]))})` : 'pending';
+        return `### ${step.key} · ${link}\n\n${t ? t.worker + ' · ' + t.status : step.role ?? step.worker}\n\n${fence(step.task)}\n\n${t ? this.continuationLine(t).map((part) => part.report ?? '').join('\n\n') : ''}`;
+      }), '## Integration', p.notes.join('\n\n'),
+      ...this.planTasks(p).filter((t) => t.planKind !== 'step').map((t) => `Task ${t.id} · ${t.worker} · ${t.planKind} · ${t.status}`),
+      '## Checks', p.checks ? `${p.checks.command}: ${p.checks.passed ? 'passed' : 'failed'}\n\n${fence(p.checks.tail)}` : p.status === 'checking' ? 'Checking…' : 'No checks yet.',
+      '## Cross-review', p.review ? this.reviewReport({ review: p.review } as Task) : p.status === 'reviewing' ? 'Reviewing…' : 'No review yet.',
+    ].filter(Boolean).join('\n\n') + '\n';
   }
 
   private recordApplied(t: Task): void {
@@ -3287,20 +4085,27 @@ export class AgentTasks implements vscode.Disposable {
   /** For the status bar's menu. */
   async showInteractive(): Promise<void> {
     const all = [...this.tasks.values()].sort((a, b) => b.started - a.started);
-    if (all.length === 0) {
+    if (all.length === 0 && !this.plans.size) {
       vscode.window.showInformationMessage('No agent tasks in this window.');
       return;
     }
     const pick = await vscode.window.showQuickPick(
-      all.map((t) => ({
+      [...this.plansList().map((p) => ({ label: `$(list-tree) ${p.id} · ${p.title}`, description: `${p.done}/${p.total} · ${p.status}${p.applied ? ', applied' : ''}`, detail: 'Plan', t: undefined as Task | undefined, plan: p.id })), ...all.map((t) => ({
         label: `${t.status === 'running' ? '$(sync~spin)' : t.status === 'queued' ? '$(clock)' : t.status === 'done' ? '$(check)' : '$(error)'} ${t.id} · ${t.worker}`,
         description: `${this.waiting(t) || t.status}${t.applied ? ', applied' : ''} · ${t.turns} ${t.runner === 'codex' || t.runner === 'google' ? 'steps' : 'turns'} · ${t.files?.length ?? 0} files`,
         detail: t.task.slice(0, 140),
-        t,
-      })),
+        t, plan: undefined as string | undefined,
+      }))],
       { title: 'Agent tasks in this window' }
     );
     if (!pick) return;
+    if (pick.plan) {
+      const action = await vscode.window.showQuickPick(['Open transcript', 'Cancel plan'], { title: pick.plan });
+      if (action === 'Open transcript') await vscode.commands.executeCommand('cppo.showAgentTaskTranscript', pick.plan);
+      else if (action === 'Cancel plan') vscode.window.showInformationMessage(this.cancel(pick.plan));
+      return;
+    }
+    if (!pick.t) return;
     const action = await vscode.window.showQuickPick(
       [
         { label: '$(book) Open transcript', a: 'transcript' },
@@ -3319,7 +4124,11 @@ export class AgentTasks implements vscode.Disposable {
   }
 
   dispose(): void {
+    this.disposed = true;
+    for (const job of this.applyCheckJobs.values()) this.stopApplyCheck(job);
+    for (const child of this.planCheckChildren.values()) if (child.pid) killSession(child.pid, 'SIGKILL');
     this.configWatch.dispose();
+    for (const p of this.plans.values()) if (!this.planFinished(p)) { p.supervisor = undefined; this.savePlan(p); }
     // The window is going away — its running tasks are NOT stopped. Each run is
     // detached with a hard wall of its own and its state is on disk: the next
     // host of this window re-adopts it (or collects its finished result), and

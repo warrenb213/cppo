@@ -230,7 +230,7 @@ export class StatusBarManager implements vscode.Disposable {
         // For when something here is stuck: agent tasks keep running through it.
         '[$(refresh) Restart extension](command:cppo.restartExtensionHost "Start this window\'s extensions again — Claude Code reconnects; agent tasks keep running")',
         tasks?.lines.length
-          ? '[$(checklist) Agent tasks](command:cppo.showAgentTasks "Open a task\'s log or patch, or cancel it")'
+          ? '[$(checklist) Agent tasks](command:cppo.showAgentTasks "Open a plan or task transcript, patch, or cancel it")'
           : '',
         workers.length ? '[$(graph) Usage](command:cppo.showUsage "How much of each worker provider\'s plan is used")' : '',
         workers.length ? '[$(type-hierarchy) Orchestration](command:cppo.showOrchestration "Which models serve which work, at what effort, with what fallbacks")' : '',

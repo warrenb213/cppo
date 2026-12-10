@@ -1,8 +1,9 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as crypto from 'crypto';
-import { ChildProcess, execFile, spawn } from 'child_process';
+import { ChildProcess, spawn } from 'child_process';
 import { killSession, LIMIT_SNIPPET } from './proc';
+import { git } from './taskGit';
 
 const DEP_DIRS = ['node_modules', '.venv', 'venv', '.virtualenv', 'vendor', '.bundle', 'bower_components', 'Pods', '.gradle'];
 const LOG_BYTES = 2 * 1024 * 1024;
@@ -19,14 +20,6 @@ export interface CheckResult {
   round: number;
   /** The checks couldn't run (checkout or setup failed): not the worker's to fix. */
   error?: string;
-}
-
-function git(repo: string, args: string[]): Promise<string> {
-  return new Promise((resolve, reject) => {
-    execFile('git', ['-C', repo, ...args], {
-      env: { ...process.env, GIT_LFS_SKIP_SMUDGE: '1' }, timeout: 120_000,
-    }, (err, stdout, stderr) => err ? reject(new Error((stderr || err.message).trim())) : resolve(stdout));
-  });
 }
 
 /** Shared by worker and check worktrees: only ignored, existing dependency folders. */
@@ -89,7 +82,7 @@ export async function runTaskChecks(opts: {
     fs.mkdirSync(cache, { recursive: true, mode: 0o700 });
     fs.chmodSync(cache, 0o700);
     created = true;
-    await git(opts.repo, ['worktree', 'add', '--detach', worktree, opts.result]);
+    await git(opts.repo, ['worktree', 'add', '--detach', worktree, opts.result], { GIT_LFS_SKIP_SMUDGE: '1' });
     await linkDependencies(opts.repo, worktree);
     if (opts.cancelled?.()) throw new Error('Checks cancelled by the lead.');
     await new Promise<void>((resolve) => {

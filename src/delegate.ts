@@ -9,7 +9,7 @@ import { WorkerHistory, scorecards, roleStatsLine } from './workerStats';
 import { workingRoot } from './workdir';
 import { decideStop, distantReset, readTranscriptTail, sessionTasks } from './handoff';
 import { log } from './log';
-import { quotaInfo, TASK_LIMITS, type AgentTasks, type QuotaHooks, type ReviewRequest, type ReviewResponse } from './agentTasks';
+import { quotaInfo, TASK_LIMITS, TaskStartValidationError, type AgentTasks, type QuotaHooks, type ReviewRequest, type ReviewResponse, type StartOptions } from './agentTasks';
 import { UsageBook, zaiQuota, fromRateLimitInfo, claudeCodeUsage, type UsageEntry, type UsageWindow } from './usage';
 import { AgyContext, AgyModel, agySignedIn, agyUsage, callAgyWorker } from './agy';
 import { callCodexWorker, CodexContext, codexUsage } from './codex';
@@ -309,6 +309,7 @@ export class DelegateServer implements vscode.Disposable {
     private readonly agents?: AgentTasks
   ) {
     this.subscription = source.onDidChange.event(() => void this.reconcile());
+    agents?.setTaskStarter(async (args, opts) => (await this.startAgent(args, opts)).r);
   }
 
   /** Server up and registered while any worker is enabled; down and unregistered otherwise. */
@@ -448,6 +449,8 @@ export class DelegateServer implements vscode.Disposable {
             'choice of model, effort and fallbacks applies. Check workers\' output before relying on it. ' +
             "After start_task, keep working: call wait_task (it waits up to 4 minutes) until every task you started is done, then review each diff and apply or report it (a task queued for a plan reset more than 10 minutes away returns at once and needs no repeated waiting); don't end your turn while tasks you started are still running. " +
             'Configured project checks run before review and failures return to the worker for a fix; set checks: false to skip them for this task. ' +
+            'Use start_plan for up to 12 related steps with after keys; wait_plan follows integration, combined checks and one review. Apply its plan id when ready. ' +
+            'apply_task_changes also accepts task_ids for combined checks, and resolve: true starts a worker when merging conflicts. ' +
             'If you lose track of a task — after a restart or a reset of your context — call list_tasks.',
         });
       case 'ping':
@@ -596,9 +599,9 @@ export class DelegateServer implements vscode.Disposable {
               description: `Turn limit (default ${TASK_LIMITS.turns.default}).`,
             },
             after: {
-              type: 'string',
+              oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' }, maxItems: 6, uniqueItems: true }],
               description:
-                "Chain: start from this task's result instead of the user's repo (waits for it if it is still running). " +
+                "Chain or fan-in: start from one task or up to six task results instead of the user's repo (waits for it if it is still running). " +
                 'Also continues a task stopped at its limit: the follow-up starts from its changes and is told where it stopped. ' +
                 'Applying a chained task also applies the unapplied tasks before it.',
             },
@@ -634,14 +637,73 @@ export class DelegateServer implements vscode.Disposable {
       {
         name: 'apply_task_changes',
         description:
-          "Apply a finished task's diff to the user's working tree (unstaged). Only after you reviewed the diff from wait_task. " +
-          'When cross-review holds a result with issues, pass accept_review: true after weighing the findings.',
+          'Apply reviewed task_id (task or plan id) or task_ids to the working tree, with combined checks. ' +
+          'Use resolve: true for conflicts or failed checks, and accept_review: true after weighing held findings. ' +
+          'While checking, nothing applies; call again with the same arguments.',
         inputSchema: { type: 'object', properties: {
-          task_id: id,
+          task_id: { ...id, description: 'A task or plan id.' },
+          task_ids: { type: 'array', items: id, minItems: 1, description: 'Apply these tasks together in order, with combined project checks.' },
+          resolve: { type: 'boolean', description: 'Start one worker to resolve merge conflicts or failing combined checks.' },
+          checks: { type: 'boolean', default: true, description: 'Run project checks on a combined apply.' },
           accept_review: { type: 'boolean', description: 'Confirm you weighed the cross-review findings and accept applying a held result.' },
-        }, required: ['task_id'] },
+        } },
       },
+      ...this.planTools(),
     ];
+  }
+
+  private planTools(): Json[] {
+    const step = { type: 'object', properties: {
+      key: { type: 'string', pattern: '^[a-z0-9-]{1,24}$' }, task: { type: 'string' },
+      role: { type: 'string' }, worker: { type: 'string' }, after: { type: 'array', items: { type: 'string' }, maxItems: 6 },
+      context: { type: 'string' }, effort: { type: 'string', enum: EFFORTS }, team: { type: 'boolean' },
+      minutes: { type: 'integer', minimum: TASK_LIMITS.minutes.min, maximum: TASK_LIMITS.minutes.max },
+      max_turns: { type: 'integer', minimum: TASK_LIMITS.turns.min, maximum: TASK_LIMITS.turns.max }, checks: { type: 'boolean' },
+    }, required: ['key', 'task'] };
+    return [
+      { name: 'start_plan', description: 'Run a plan of steps, then integrate, check and review the combined change.',
+        inputSchema: { type: 'object', properties: { title: { type: 'string' }, context: { type: 'string' },
+          steps: { type: 'array', items: step, minItems: 1, maxItems: 12 }, review: { type: 'boolean', default: true } }, required: ['steps'] } },
+      { name: 'wait_plan', description: 'Wait for a plan, then return step progress or the reports and combined diff.',
+        inputSchema: { type: 'object', properties: { plan_id: { type: 'string' }, seconds: { type: 'integer', minimum: 1, maximum: 240 } }, required: ['plan_id'] } },
+      { name: 'retry_plan_step', description: 'Replace one finished plan step and rerun its dependents.',
+        inputSchema: { type: 'object', properties: { plan_id: { type: 'string' }, key: { type: 'string' },
+          task: { type: 'string' }, role: { type: 'string' }, worker: { type: 'string' } }, required: ['plan_id', 'key'] } },
+    ];
+  }
+
+  /** Plans and ordinary tasks use exactly the same routing, limits and consent path. */
+  private async startAgent(args: Json, opts: StartOptions = {}) {
+    const routed = await this.route(args, 'agent');
+    if ('error' in routed) throw new TaskStartValidationError(routed.error);
+    const { worker: w } = routed.order[0];
+    const explicitEffort = asEffort(args.effort);
+    const effort = clampEffort(explicitEffort ?? routed.order[0].effort, w.efforts) as Effort | undefined;
+    const passed = routed.skipped.map((x) => `${x.worker} skipped: ${x.reason}`);
+    const task = typeof args.task === 'string' ? args.task.trim() : '';
+    if (!task) throw new Error('`task` is required.');
+    const context = typeof args.context === 'string' ? args.context : undefined;
+    if (task.length + (context?.length ?? 0) > MAX_CONTEXT_CHARS) throw new Error(`Too much to send (limit ${MAX_CONTEXT_CHARS} characters).`);
+    const after = typeof args.after === 'string' && args.after ? args.after : Array.isArray(args.after) && args.after.length ? args.after : undefined;
+    if (after && typeof after !== 'string' && after.some((id: unknown) => typeof id !== 'string' || !id)) throw new Error('after must contain task ids.');
+    if (args.after !== undefined && args.after !== '' && !Array.isArray(args.after) && !after) throw new Error('after must be a task id or array of task ids.');
+    const include = Array.isArray(args.include) ? args.include.filter((x): x is string => typeof x === 'string' && x.trim() !== '').map((x) => x.trim()) : [];
+    const r = await this.agents!.start(w.id, task, {
+      context,
+      waitUntil: routed.waitUntil, waitReason: routed.waitReason,
+      routeWorker: typeof args.worker === 'string' && !args.role ? args.worker : undefined,
+      after,
+      include,
+      team: args.team === true,
+      checks: args.checks !== false,
+      review: args.review !== false,
+      role: routed.role,
+      effort, explicitEffort,
+      minutes: typeof args.minutes === 'number' ? args.minutes : undefined,
+      maxTurns: typeof args.max_turns === 'number' ? args.max_turns : undefined,
+      ...opts,
+    });
+    return { r, routed, w, effort, after, passed };
   }
 
   /** Refreshes what can be read without spending anything (Z.ai's monitor), then formats the book. */
@@ -682,39 +744,29 @@ export class DelegateServer implements vscode.Disposable {
       try { return text(projectBriefing(await workspaceRepoRoot(), runner).text); }
       catch { return text(''); }
     }
-    if (this.agents && ['start_task', 'wait_task', 'cancel_task', 'apply_task_changes', 'list_tasks'].includes(name)) {
+    if (this.agents && ['start_task', 'wait_task', 'cancel_task', 'apply_task_changes', 'list_tasks', 'start_plan', 'wait_plan', 'retry_plan_step'].includes(name)) {
       try {
         const id = String(args.task_id ?? '');
         if (name === 'list_tasks') {
           return text(this.agents.listText(typeof args.status === 'string' && args.status ? args.status : undefined));
         }
+        if (name === 'start_plan') {
+          const r = await this.agents.startPlan({ title: typeof args.title === 'string' ? args.title : undefined,
+            context: typeof args.context === 'string' ? args.context : undefined, steps: args.steps, review: args.review !== false });
+          return text(`Started plan ${r.id}. Call wait_plan with plan_id "${r.id}" until it finishes, then review and apply or report it.`);
+        }
+        if (name === 'wait_plan') {
+          const r = await this.agents.waitPlan(String(args.plan_id ?? ''), Number(args.seconds) || 120);
+          return text(r.text, r.isError);
+        }
+        if (name === 'retry_plan_step') {
+          const r = await this.agents.retryPlanStep(String(args.plan_id ?? ''), String(args.key ?? ''), {
+            task: typeof args.task === 'string' ? args.task : undefined, role: typeof args.role === 'string' ? args.role : undefined,
+            worker: typeof args.worker === 'string' ? args.worker : undefined });
+          return text(r.text, r.isError);
+        }
         if (name === 'start_task') {
-          const routed = await this.route(args, 'agent');
-          if ('error' in routed) return text(routed.error, true);
-          const { worker: w } = routed.order[0];
-          const explicitEffort = asEffort(args.effort);
-          const effort = clampEffort(explicitEffort ?? routed.order[0].effort, w.efforts) as Effort | undefined;
-          const passed = routed.skipped.map((x) => `${x.worker} skipped: ${x.reason}`);
-          const task = typeof args.task === 'string' ? args.task.trim() : '';
-          if (!task) return text('`task` is required.', true);
-          const context = typeof args.context === 'string' ? args.context : undefined;
-          if (task.length + (context?.length ?? 0) > MAX_CONTEXT_CHARS) return text(`Too much to send (limit ${MAX_CONTEXT_CHARS} characters).`, true);
-          const after = typeof args.after === 'string' && args.after ? args.after : undefined;
-          const include = Array.isArray(args.include) ? args.include.filter((x): x is string => typeof x === 'string' && x.trim() !== '').map((x) => x.trim()) : [];
-          const r = await this.agents.start(w.id, task, {
-            context,
-            waitUntil: routed.waitUntil, waitReason: routed.waitReason,
-            routeWorker: typeof args.worker === 'string' && !args.role ? args.worker : undefined,
-            after,
-            include,
-            team: args.team === true,
-            checks: args.checks !== false,
-            review: args.review !== false,
-            role: routed.role,
-            effort, explicitEffort,
-            minutes: typeof args.minutes === 'number' ? args.minutes : undefined,
-            maxTurns: typeof args.max_turns === 'number' ? args.max_turns : undefined,
-          });
+          const { r, routed, w, effort, after, passed } = await this.startAgent(args);
           const stats = !args.role ? `\n${roleStatsLine(this.scorecards(), w.id, routed.role)}` : '';
           const briefing = r.briefing ? `\n${describeBriefing(r.briefing)}` : '';
           if (r.waitUntil) return text(`Queued task ${r.id} until ${new Date(r.waitUntil).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })} — every worker for ${routed.role ? `role ${routed.role}` : w.id} is out of quota (${r.waitReason}). CPPO will re-route automatically; ${distantReset({ status: 'queued', waitUntil: r.waitUntil }) ? "you don't need to keep waiting" : 'call wait_task again now and keep waiting'}.${briefing}${stats}`);
@@ -730,7 +782,10 @@ export class DelegateServer implements vscode.Disposable {
           return text(r.text, r.isError);
         }
         if (name === 'cancel_task') return text(this.agents.cancel(id));
-        const r = await this.agents.apply(id, args.accept_review === true);
+        if ((args.task_id === undefined) === (args.task_ids === undefined)) return text('Pass exactly one of task_id or task_ids.', true);
+        if (args.task_id !== undefined && (typeof args.task_id !== 'string' || !args.task_id)) return text('task_id must be a nonempty task or plan id.', true);
+        if (args.task_ids !== undefined && !Array.isArray(args.task_ids)) return text('task_ids must be a nonempty list of task or plan ids.', true);
+        const r = await this.agents.apply(Array.isArray(args.task_ids) ? args.task_ids : id, args.accept_review === true, args.resolve === true, args.checks !== false);
         return text(r.text, r.isError);
       } catch (err) {
         return text((err as Error).message, true);

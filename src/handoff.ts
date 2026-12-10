@@ -13,7 +13,7 @@ export interface TaskView {
   waitReason?: string;
 }
 
-const TASK_ID = 't[a-z0-9]{9,}';
+const TASK_ID = '[tp][a-z0-9]{9,}';
 
 /** Only tool results tell us what this session started and actually read. */
 export function sessionTasks(transcript: string): { started: string[]; read: Set<string> } {
@@ -29,11 +29,11 @@ export function sessionTasks(transcript: string): { started: string[]; read: Set
           ? block.content.filter((b: { type?: string; text?: unknown }) => b?.type === 'text' && typeof b.text === 'string').map((b: { text: string }) => b.text) : [];
         for (const value of texts) {
           const text = value.trimStart();
-          const start = text.match(new RegExp(`^(?:Started|Queued) task (${TASK_ID})\\b`));
+          const start = text.match(new RegExp(`^(?:Started|Queued) (?:task|plan) (${TASK_ID})\\b`));
           if (start) started.add(start[1]);
-          const finished = text.match(new RegExp(`^(?:Task (${TASK_ID}): (?:done|failed|cancelled)\\b|Applied task (${TASK_ID})\\b)`));
+          const finished = text.match(new RegExp(`^(?:(?:Task|Plan) (${TASK_ID}): (?:done|failed|cancelled)\\b|Applied (?:task|plan) (${TASK_ID})\\b)`));
           if (finished) read.add(finished[1] ?? finished[2]);
-          if (/^(?:Applied the chain |Nothing to apply: )/.test(text)) {
+          if (/^(?:Applied the chain |Applied tasks |Nothing to apply: )/.test(text)) {
             for (const id of text.match(new RegExp(`\\b${TASK_ID}\\b`, 'g')) ?? []) read.add(id);
           }
         }
@@ -81,17 +81,17 @@ export function decideStop(o: { transcript: string; task: (id: string) => TaskVi
     .filter((t) => !distantReset(t));
   const running = tasks.filter((t) => t.status === 'running' || t.status === 'queued');
   if (running.length) {
-    const describe = (t: TaskView) => `Agent task ${t.id} on ${t.worker} is ${t.status === 'queued' ? 'queued' : 'still running'} (${t.minutes} min, ${t.turns} turns; last: ${t.lastAction ?? '—'}).`;
+    const describe = (t: TaskView) => `${t.id.startsWith('p') ? 'Plan' : 'Agent task'} ${t.id}${t.id.startsWith('p') ? '' : ` on ${t.worker}`} is ${t.status === 'queued' ? 'queued' : 'still running'} (${t.minutes} min, ${t.turns} turns; last: ${t.lastAction ?? '—'}).`;
     return {
       block: true,
       reason: running.slice(0, 5).map(describe).join('\n') + (running.length > 5 ? `\n…and ${running.length - 5} more.` : '') +
-        `\nDon't end your turn while ${running.length === 1 ? 'it runs' : 'they run'}: call wait_task with task_id "${running[0].id}" now (it waits up to 4 minutes) and keep calling it until ${running.length === 1 ? 'it is' : 'each is'} done${running.length > 1 ? ', waiting for them one by one' : ''}, then review the result and apply or report it.`,
+        `\nDon't end your turn while ${running.length === 1 ? 'it runs' : 'they run'}: call ${running[0].id.startsWith('p') ? 'wait_plan with plan_id' : 'wait_task with task_id'} "${running[0].id}" now (it waits up to 4 minutes) and keep calling it until ${running.length === 1 ? 'it is' : 'each is'} done${running.length > 1 ? ', waiting for them one by one' : ''}, then review the result and apply or report it.`,
     };
   }
   const unread = tasks.find((t) => !session.read.has(t.id));
   if (unread) return {
     block: true,
-    reason: `Agent task ${unread.id} on ${unread.worker} has finished but you haven't read its result. Call wait_task with task_id "${unread.id}" to get its report and diff, review it, then apply it with apply_task_changes or tell the user why not.`,
+    reason: `${unread.id.startsWith('p') ? 'Plan' : 'Agent task'} ${unread.id}${unread.id.startsWith('p') ? '' : ` on ${unread.worker}`} has finished but you haven't read its result. Call ${unread.id.startsWith('p') ? 'wait_plan with plan_id' : 'wait_task with task_id'} "${unread.id}" to get its report and diff, review it, then apply it with apply_task_changes or tell the user why not.`,
   };
   return { block: false };
 }

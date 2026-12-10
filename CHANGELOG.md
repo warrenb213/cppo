@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.30.0 — 2026-12-10
+
+### Added
+
+- **Plans.** `start_plan` runs up to 12 related steps across workers, each building on the steps it names. All steps start from one snapshot of your repo. When they finish, CPPO merges their results (a worker resolves any conflicts), runs your project checks on the combined result (failures go back to a worker), and has it cross-reviewed once. `wait_plan` reports progress in one short reply; `apply_task_changes` with the plan id applies the whole plan. A step that fails, is cancelled or stops at its limit fails the plan, and can be rerun with `retry_plan_step`. Plans survive a restart and show in `list_tasks`, the status bar menu and transcripts.
+- **Building on several tasks.** `start_task`'s `after` takes up to six tasks; the new task starts from their merged results and resolves any conflicts between them first.
+- **Applying several tasks together.** `apply_task_changes` takes `task_ids`. CPPO merges them, runs your project checks on the combined result before touching your files, and applies them as one change. Long checks run in the background: call again with the same arguments to apply once they pass.
+- **3-way apply.** When a task's changes no longer apply cleanly because your files changed meanwhile, CPPO merges them with your current files instead, keeping your edits. Where both changed the same lines nothing is applied; `resolve: true` has a worker merge the change onto your current files, with checks and review as usual. Your staged changes are never touched.
+- **Task results kept safe.** Hidden git references keep each task's starting point and result from being deleted by git's routine cleanup; they're removed with the task's record.
+
 ## 1.29.0 — 2026-12-10
 
 ### Added
