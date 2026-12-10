@@ -2,7 +2,7 @@
   "name": "cppo",
   "displayName": "CPPO — Claude Parallel Profile Orchestration",
   "description": "Make Claude Code the lead of a multi-model team. The Claude in your chat hands focused questions and real, sandboxed coding work to the other models you use — GLM on Z.ai, GPT through OpenAI Codex, Gemini through Google AI, Claude on your own plan — routes each kind of work by rules you set once, and reviews every change before it reaches your code. Underneath: a different Claude account in each VS Code window, with one shared conversation history.",
-  "version": "1.25.1",
+  "version": "1.26.0",
   "publisher": "BeboutItSolutions",
   "icon": "images/icon.png",
   "repository": {
@@ -83,6 +83,28 @@
           "minimum": 50,
           "maximum": 100,
           "markdownDescription": "While a task runs, CPPO checks its plan's usage every 10 minutes and hands off at this percentage of a usage window. Set 100 to hand off only when the plan actually runs out."
+        },
+        "cppo.agentTasks.checks": {
+          "type": "string",
+          "default": "",
+          "scope": "resource",
+          "markdownDescription": "Shell command to build/test each completed agent result before review (for example `npm run compile`). Empty disables checks. Runs the worker's code on this machine in a fresh worktree; failures go back to the worker to fix."
+        },
+        "cppo.agentTasks.checkRounds": {
+          "type": "integer",
+          "default": 2,
+          "minimum": 0,
+          "maximum": 5,
+          "scope": "resource",
+          "markdownDescription": "Fix rounds after the project's checks fail (0–5). Zero reports failures without starting a fix worker."
+        },
+        "cppo.agentTasks.checkMinutes": {
+          "type": "integer",
+          "default": 20,
+          "minimum": 1,
+          "maximum": 120,
+          "scope": "resource",
+          "markdownDescription": "Time limit in minutes for each check run (1–120), separate from the worker's time limit."
         },
         "cppo.agentTasks.teamMode": {
           "type": "string",

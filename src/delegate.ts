@@ -440,6 +440,7 @@ export class DelegateServer implements vscode.Disposable {
             'second-opinion, review, hard-reasoning, implement, test-and-fix, vector-art, 2d-art) so the user\'s ' +
             'choice of model, effort and fallbacks applies. Check workers\' output before relying on it. ' +
             "After start_task, keep working: call wait_task (it waits up to 4 minutes) until every task you started is done, then review each diff and apply or report it; don't end your turn while tasks you started are still running. " +
+            'Configured project checks run before review and failures return to the worker for a fix; set checks: false to skip them for this task. ' +
             'If you lose track of a task — after a restart or a reset of your context — call list_tasks.',
         });
       case 'ping':
@@ -542,6 +543,7 @@ export class DelegateServer implements vscode.Disposable {
           'sees only its copy and what you put in task/context: gitignored files (scratch folders, build output) ' +
           'are not in it unless listed in `include` — or named in task/context by absolute path, which copies ' +
           "that file in. Keep calling wait_task until it is done, then review the diff and apply or report it; don't end your turn while it runs. " +
+          'Configured project checks run before review and failures return to the worker for a fix; set checks: false to skip them for this task. ' +
           'If you lose track of a task — after a restart or a reset of your context — call list_tasks.',
         inputSchema: {
           type: 'object',
@@ -553,6 +555,7 @@ export class DelegateServer implements vscode.Disposable {
             },
             worker: { type: 'string', description: `A specific agent-enabled worker instead of a role — see list_workers (at session start: ${ids.join(', ')}).` },
             task: { type: 'string', description: 'The job, stated completely, with how to verify it.' },
+            checks: { type: 'boolean', default: true, description: 'Run the configured project checks before review; false skips them (for example for docs-only work).' },
             context: { type: 'string', description: 'Anything it needs beyond the repo itself.' },
             team: {
               type: 'boolean',
@@ -674,6 +677,7 @@ export class DelegateServer implements vscode.Disposable {
             after,
             include,
             team: args.team === true,
+            checks: args.checks !== false,
             role: routed.role,
             effort,
             minutes: typeof args.minutes === 'number' ? args.minutes : undefined,

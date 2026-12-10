@@ -14,6 +14,7 @@ import { AGENT_DISABLED, CodexContext, CodexEvent, CodexTeamUsage, codexShellArg
 import { clampEffort, Effort } from './roles';
 import { jsonLines, readMemberLog, saveMemberLog } from './memberLogs';
 import { killSession, LIMIT_SNIPPET, sessionPids } from './proc';
+import { CheckResult, linkDependencies, runTaskChecks } from './taskChecks';
 
 /**
  * Agent tasks: a worker that does real work, not just answers.
@@ -96,6 +97,8 @@ function continueOnQuota(): boolean {
 }
 
 type Status = 'queued' | 'running' | 'done' | 'failed' | 'cancelled';
+type LineReason = 'quota' | 'checks';
+interface CheckConfig { command: string; rounds: number; minutes: number }
 
 interface Task {
   id: string;
@@ -139,6 +142,14 @@ interface Task {
   quota?: { message: string; until?: number; at: number; proactive: boolean; scopes?: string[] };
   handedOffTo?: string;
   handedOffFrom?: string;
+  /** Why this successor was started; older saved successors were quota hand-offs. */
+  lineReason?: LineReason;
+  skipChecks?: boolean;
+  checkConfig?: CheckConfig;
+  phase?: 'checking';
+  checks?: CheckResult;
+  /** Persist the gap between recording a failed check and linking its fix successor. */
+  checkFixPending?: boolean;
   tried?: string[];
   handoffNote?: string;
   costUsd?: number;
@@ -151,7 +162,7 @@ interface Task {
   written: Set<string>;
   /** New files that only appeared as side effects of commands (build output, caches) — left out of the patch. */
   sideEffects?: string[];
-  /** Dependency folders linked into the worktree (DEP_DIRS). */
+  /** Dependency folders linked into the worktree by linkDependencies(). */
   links?: string[];
   /** What the snapshot left out (untracked over budget, LFS files), for the worker and the lead. */
   snapshotNote?: string;
@@ -270,8 +281,6 @@ const INCLUDE_COUNT_MAX = 2_000;
  */
 /** New files that are caches or build output, never the work — for runners that create files through the shell. */
 const CACHE_LIKE = /(^|\/)(__pycache__|node_modules|\.cache|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.next|\.turbo|\.venv|venv|dist|build|target|coverage)\/|\.(pyc|pyo|o|obj|class|log|tmp|swp|orig|rej)$|~$/i;
-
-const DEP_DIRS = ['node_modules', '.venv', 'venv', '.virtualenv', 'vendor', '.bundle', 'bower_components', 'Pods', '.gradle'];
 
 /** The workers MCP server, as agent runs see it (restricted token: consult tools only). */
 const CONSULT_SERVER = 'cppo';
@@ -892,6 +901,7 @@ export class AgentTasks implements vscode.Disposable {
   readonly onDidChange = new vscode.EventEmitter<void>();
   /** Above 0 while a saved log is replayed: render() and kill() are held back until it ends. */
   private replaying = 0;
+  private checksHintShown = false;
   /** Raising the limit starts queued tasks at once. */
   private readonly configWatch = vscode.workspace.onDidChangeConfiguration((e) => {
     if (e.affectsConfiguration('cppo.agentTasks.maxRunning')) void this.promote();
@@ -947,7 +957,7 @@ export class AgentTasks implements vscode.Disposable {
 
   private handoffLabel(t: Task): string {
     return (t.handedOffTo ? ` → handed off to ${t.handedOffTo}` : '') +
-      (t.handedOffFrom ? ` ← from ${t.handedOffFrom} (quota)` : '') +
+      (t.handedOffFrom ? ` ← from ${t.handedOffFrom} (${t.lineReason ?? 'quota'})` : '') +
       (t.handoffNote ? ` · ${t.handoffNote}` : '');
   }
 
@@ -972,7 +982,8 @@ export class AgentTasks implements vscode.Disposable {
       minutes: t.minutes, maxTurns: t.maxTurns, role: t.role, effort: t.effort, runner: t.runner, model: t.model,
       pid: t.pid, supervisor: t.supervisor, links: t.links, snapshotNote: t.snapshotNote, error: t.error,
       runnerError: t.runnerError, quota: t.quota, handedOffTo: t.handedOffTo, handedOffFrom: t.handedOffFrom,
-      tried: t.tried, handoffNote: t.handoffNote,
+      tried: t.tried, handoffNote: t.handoffNote, lineReason: t.lineReason,
+      skipChecks: t.skipChecks, checkConfig: t.checkConfig, phase: t.phase, checks: t.checks, checkFixPending: t.checkFixPending,
       cancelling: t.cancelling, applied: t.applied, report: t.report, files: t.files, stat: t.stat,
       sideEffects: t.sideEffects, patchFile: t.patchFile, costUsd: t.costUsd, inTok: t.inTok, outTok: t.outTok,
       turns: t.turns, toolUses: t.toolUses, lastText: t.lastText, lastAction: t.lastAction,
@@ -1063,6 +1074,13 @@ export class AgentTasks implements vscode.Disposable {
           typeof (j.quota as Task['quota'])?.at === 'number' ? j.quota as Task['quota'] : undefined,
         handedOffTo: typeof j.handedOffTo === 'string' ? j.handedOffTo : undefined,
         handedOffFrom: typeof j.handedOffFrom === 'string' ? j.handedOffFrom : undefined,
+        lineReason: j.lineReason === 'checks' ? 'checks' : j.handedOffFrom ? 'quota' : undefined,
+        skipChecks: j.skipChecks === true,
+        checkConfig: j.checkConfig && typeof (j.checkConfig as CheckConfig).command === 'string' ? j.checkConfig as CheckConfig : undefined,
+        phase: j.phase === 'checking' ? 'checking' : undefined,
+        checks: j.checks && typeof (j.checks as CheckResult).command === 'string' && typeof (j.checks as CheckResult).passed === 'boolean' ? j.checks as CheckResult : undefined,
+        checkFixPending: j.checkFixPending === true,
+        handoffPending: j.checkFixPending === true,
         tried: Array.isArray(j.tried) ? j.tried.filter((x): x is string => typeof x === 'string') : undefined,
         handoffNote: typeof j.handoffNote === 'string' ? j.handoffNote : undefined,
         costUsd: typeof j.costUsd === 'number' ? j.costUsd : undefined,
@@ -1106,6 +1124,14 @@ export class AgentTasks implements vscode.Disposable {
       t.savedJson = JSON.stringify(this.stateOf(t));
       this.tasks.set(t.id, t);
     }
+    // start() saves the successor before its predecessor's link. Repair that small restart gap.
+    for (const t of this.tasks.values()) {
+      const pred = t.handedOffFrom ? this.tasks.get(t.handedOffFrom) : undefined;
+      if (pred && !pred.handedOffTo) {
+        pred.handedOffTo = t.id;
+        this.save(pred);
+      }
+    }
   }
 
   /**
@@ -1119,6 +1145,18 @@ export class AgentTasks implements vscode.Disposable {
     for (const t of [...this.tasks.values()]) {
       // Task state survives a host restart; restore its still-live plan block as well.
       if (t.quota?.until && t.quota.until > Date.now()) await this.quota?.exhausted(t.worker, t.quota.until, t.quota.message, t.quota.scopes);
+      if (t.phase === 'checking' || t.checkFixPending) {
+        if (t.supervisor && t.supervisor !== process.pid) {
+          try { process.kill(t.supervisor, 0); continue; } catch { /* take over */ }
+        }
+        // The previous check may still be alive, including its children. Stop it before removing its checkout.
+        if (t.pid) killSession(t.pid, 'SIGKILL');
+        t.pid = undefined;
+        t.supervisor = process.pid;
+        if (t.phase === 'checking') void this.runChecks(t).catch((err) => log(`agent task ${t.id}: checks recovery failed — ${err}`));
+        else void this.completeChecks(t);
+        continue;
+      }
       if (t.status === 'done' || t.status === 'failed' || t.status === 'cancelled') {
         if (t.patchFile && !fs.existsSync(t.patchFile)) {
           t.patchFile = undefined;
@@ -1229,9 +1267,9 @@ export class AgentTasks implements vscode.Disposable {
           // A worktree the old dispose() would have removed: take it out of the
           // user's repo before the task dir that names it disappears.
           const j = this.readState(dir);
-          const worktree = path.join(dir, 'worktree');
           const repo = typeof j?.repo === 'string' ? j.repo : undefined;
-          if (fs.existsSync(worktree) && repo) {
+          for (const worktree of [path.join(dir, 'worktree'), path.join(dir, 'check')]) {
+            if (!fs.existsSync(worktree) || !repo) continue;
             try {
               execFileSync('git', ['-C', repo, 'worktree', 'remove', '--force', worktree], { stdio: 'ignore', timeout: 60_000 });
             } catch {
@@ -1268,7 +1306,7 @@ export class AgentTasks implements vscode.Disposable {
         case 'queued':
           return `$(clock) **${name}** · queued${t.after ? ` after ${t.after}` : ''} — ${what}`;
         case 'running':
-          return `$(sync~spin) **${name}** · ${t.turns} ${t.runner === 'codex' || t.runner === 'google' ? 'steps' : 'turns'} · ${time}${t.lastAction ? ` · \`${t.lastAction.slice(0, 60).replace(/`/g, "'")}\`` : ''} — ${what}`;
+          return `$(sync~spin) **${name}** · ${t.phase ? 'checking · ' : ''}${t.turns} ${t.runner === 'codex' || t.runner === 'google' ? 'steps' : 'turns'} · ${time}${t.lastAction ? ` · \`${t.lastAction.slice(0, 60).replace(/`/g, "'")}\`` : ''} — ${what}`;
         case 'done':
           return `$(check) **${name}** · done in ${time} · ${t.files?.length ?? 0} file${t.files?.length === 1 ? '' : 's'} changed${t.applied ? ' · **applied**' : t.files?.length ? ' · not applied' : ''} — ${what}`;
         default:
@@ -1306,7 +1344,7 @@ export class AgentTasks implements vscode.Disposable {
         const ago = Math.max(0, Math.round((Date.now() - t.started) / 60_000));
         const ended = t.status !== 'running' && t.status !== 'queued';
         const applied = ended && t.files?.length ? (t.applied ? ' · applied' : ' · not applied') : '';
-        return `${t.id} · ${t.worker}${t.team ? ' · team' : ''} · ${t.status}${this.handoffLabel(t)} · started ${ago} min ago · ${t.turns} ${steps} · ${t.files?.length ?? 0} files${applied} — "${t.task.slice(0, 80).replace(/\s+/g, ' ')}"`;
+        return `${t.id} · ${t.worker}${t.team ? ' · team' : ''} · ${t.handoffPending ? 'running' : t.status}${t.phase ? ' · checking' : ''}${this.handoffLabel(t)} · started ${ago} min ago · ${t.turns} ${steps} · ${t.files?.length ?? 0} files${applied} — "${t.task.slice(0, 80).replace(/\s+/g, ' ')}"`;
       });
     if (!rows.length) return filter ? `No ${filter} tasks in this window.` : 'No tasks in this window yet — start_task begins one.';
     return rows.join('\n') + '\n(running: call wait_task; finished and not applied: review with wait_task, then apply_task_changes)';
@@ -1320,7 +1358,7 @@ export class AgentTasks implements vscode.Disposable {
     const out: string[] = [
       `# Agent task ${t.id} · ${t.worker}`,
       [
-        `**Status:** ${t.status}${t.applied ? ' (applied)' : ''}`,
+        `**Status:** ${t.handoffPending ? 'running' : t.status}${t.phase ? ' · checking' : ''}${t.applied ? ' (applied)' : ''}`,
         `**Started:** ${new Date(t.started).toLocaleString()} · ${secs < 120 ? `${secs} s` : `${Math.round(secs / 60)} min`}`,
         t.model ? `**Run by:** ${t.runner === 'google' ? 'Google AI (Antigravity, edit-only)' : t.runner === 'codex' ? 'Codex' : 'Claude Code'} on ${t.model}${t.effort ? `, effort ${t.effort}` : ''}${t.role ? ` · role ${t.role}` : ''}${t.team ? ' · team' : ''}` : '',
         `**Limits:** ${t.minutes} min, ${t.maxTurns} ${t.runner === 'codex' || t.runner === 'google' ? 'steps' : 'turns'}`,
@@ -1370,6 +1408,11 @@ export class AgentTasks implements vscode.Disposable {
     if (other.length) out.push(details('Other output', fence(clip(other.join('\n'), 3000))));
     out.push(...teamTranscript(members));
     if (t.report) out.push('## Report', t.report.trim());
+    if (t.phase || t.checks) out.push('## Checks',
+      fence(t.checks?.command ?? t.checkConfig?.command ?? '', 'sh'),
+      t.phase ? '_Checking…_' : this.checkSummary(t),
+      t.checks ? `Duration: ${Math.round(t.checks.ms / 1000)} s · fix round ${t.checks.round}` : '',
+      t.checks?.tail ? details('Output (last part)', fence(t.checks.tail)) : '');
     if (t.stat) out.push('## Changes', fence(t.stat), t.patchFile ? `Patch: \`${t.patchFile}\`` : '');
     if (t.sideEffects?.length) out.push(`_Left out as side effects of commands: ${t.sideEffects.slice(0, 20).join(', ')}${t.sideEffects.length > 20 ? ', …' : ''}_`);
     if (t.status === 'running') out.push('---', '_Still running — this view updates as it goes._');
@@ -1563,7 +1606,7 @@ export class AgentTasks implements vscode.Disposable {
   async start(
     worker: string,
     task: string,
-    opts: { context?: string; after?: string; include?: string[]; minutes?: number; maxTurns?: number; role?: string; effort?: Effort; team?: boolean; consented?: boolean; tried?: string[]; handedOffFrom?: string; handoffNote?: string } = {}
+    opts: { context?: string; after?: string; include?: string[]; minutes?: number; maxTurns?: number; role?: string; effort?: Effort; team?: boolean; consented?: boolean; tried?: string[]; handedOffFrom?: string; handoffNote?: string; lineReason?: LineReason; checks?: boolean; checkConfig?: CheckConfig } = {}
   ): Promise<{ id: string; queued: boolean; note?: string }> {
     if (opts.team && !opts.consented) {
       const config = vscode.workspace.getConfiguration('cppo');
@@ -1587,7 +1630,7 @@ export class AgentTasks implements vscode.Disposable {
     if (after) {
       pred = this.tasks.get(after);
       if (!pred) throw new Error(this.unknownId(after));
-      if (opts.handedOffFrom && pred.cancelling) throw new Error(`Task ${after}'s quota hand-off was cancelled by the lead.`);
+      if (opts.handedOffFrom && pred.cancelling) throw new Error(`Task ${after}'s continuation was cancelled by the lead.`);
       if ((pred.status === 'failed' || pred.status === 'cancelled') && !pred.result) throw new Error(`Task ${after} ${pred.status} before it changed anything — nothing to build on.`);
     }
     const id = `t${Date.now().toString(36)}${crypto.randomBytes(2).toString('hex')}`;
@@ -1600,6 +1643,7 @@ export class AgentTasks implements vscode.Disposable {
       minutes: bound(opts.minutes, TASK_LIMITS.minutes), maxTurns: bound(opts.maxTurns, TASK_LIMITS.turns),
       role: opts.role, effort: opts.effort, team: opts.team === true,
       tried: opts.tried ?? [worker], handedOffFrom: opts.handedOffFrom, handoffNote: opts.handoffNote,
+      lineReason: opts.lineReason, skipChecks: opts.checks === false, checkConfig: opts.checkConfig ?? this.checkSettings(repo),
     };
     const notes: string[] = [];
     const refused: string[] = [];
@@ -1654,7 +1698,12 @@ export class AgentTasks implements vscode.Disposable {
 
   private async promoteQueued(): Promise<void> {
     for (const t of [...this.tasks.values()].filter((x) => x.status === 'queued').sort((a, b) => a.started - b.started)) {
-      const pred = t.after ? this.tasks.get(t.after) : undefined;
+      let pred = t.after ? this.tasks.get(t.after) : undefined;
+      if (pred && t.handedOffFrom !== pred.id) {
+        pred = this.latest(pred);
+        t.after = pred.id;
+        if (pred.handoffPending) continue;
+      }
       // A predecessor stopped at a limit still has its changes (result): build on them.
       if (pred && (pred.status === 'failed' || pred.status === 'cancelled') && !pred.result) {
         t.status = 'failed';
@@ -1704,19 +1753,7 @@ export class AgentTasks implements vscode.Disposable {
     const config = path.join(t.dir, 'config');
     // LFS files stay pointers: a checkout must not copy their content (10,861 of them in one repo).
     await git(t.repo, ['worktree', 'add', '--detach', t.worktree, t.base], { GIT_LFS_SKIP_SMUDGE: '1' }, { timeoutMs: SNAPSHOT_GIT_TIMEOUT_MS });
-    t.links = [];
-    for (const name of DEP_DIRS) {
-      const from = path.join(t.repo, name);
-      const to = path.join(t.worktree, name);
-      try {
-        if (!fs.statSync(from).isDirectory() || fs.existsSync(to)) continue;
-        await git(t.repo, ['check-ignore', '-q', name]); // throws unless ignored
-        fs.symlinkSync(from, to, 'dir');
-        t.links.push(name);
-      } catch {
-        /* not there, not ignored, or not linkable */
-      }
-    }
+    t.links = await linkDependencies(t.repo, t.worktree);
     if (t.links.length) log(`agent task ${t.id}: linked ${t.links.join(', ')} from the repo`);
     t.runner = spec.runner === 'google' && spec.google ? 'google' : spec.runner === 'codex' && spec.codex ? 'codex' : 'claude';
     t.model = spec.runModel;
@@ -2475,8 +2512,13 @@ export class AgentTasks implements vscode.Disposable {
     t.ended = Date.now();
     t.child = undefined;
     log(`agent task ${t.id}: ${t.status}${t.error && t.status !== 'done' ? ` (${t.error})` : ''} in ${Math.round((t.ended - t.started) / 1000)} s, ${t.turns} ${t.runner === 'codex' || t.runner === 'google' ? 'steps' : 'turns'}, ${t.files?.length ?? 0} files changed`);
-    this.save(t);
     this.onTaskDone?.(t.worker, t.inTok ?? 0, t.outTok ?? 0);
+    t.checkConfig ??= this.checkSettings(t.repo);
+    if (t.status === 'done' && t.result && this.chain(t).some((part) => part.files?.length) && !t.skipChecks && t.checkConfig.command) {
+      await this.runChecks(t);
+      return;
+    }
+    this.save(t);
     t.handoffPending = Boolean(t.quota && !t.cancelling && continueOnQuota());
     try {
       await this.handoff(t);
@@ -2503,16 +2545,7 @@ export class AgentTasks implements vscode.Disposable {
     const tried = leadUsable
       ? (t.tried ?? []).filter((worker) => worker !== t.worker)
       : [...new Set([...(t.tried ?? []), t.worker])];
-    let count = 0;
-    let prev = t;
-    const seen = new Set([t.id]);
-    while (prev.handedOffFrom) {
-      const parent = this.tasks.get(prev.handedOffFrom);
-      if (!parent || seen.has(parent.id)) break;
-      count++;
-      seen.add(parent.id);
-      prev = parent;
-    }
+    const count = this.lineCount(t, 'quota');
     const next = count < 3 && t.result ? await this.quota.next(t.role ?? 'implement', tried) : undefined;
     if (t.cancelling) return; // the lead may have cancelled while usage was being read
     if (!next) {
@@ -2525,11 +2558,135 @@ export class AgentTasks implements vscode.Disposable {
     const successor = await this.start(next.worker, t.task, {
       context: t.context, after: t.id, role: t.role, effort: next.effort, team: t.team, consented: true,
       minutes: Math.max(30, remaining), maxTurns: t.maxTurns, tried: [...tried, next.worker], handedOffFrom: t.id,
-      handoffNote: next.note || undefined,
+      handoffNote: next.note || undefined, lineReason: 'quota', checks: !t.skipChecks, checkConfig: t.checkConfig,
     });
     const message = `${t.model ?? t.worker} ${this.quotaDescription(t)} (resets ${resetTime(t.quota.until)}) — task ${t.id} continues on ${this.tasks.get(successor.id)?.worker ?? next.worker}.`;
     log(message);
     void vscode.window.showInformationMessage(message);
+  }
+
+  private checkSettings(repo: string): CheckConfig {
+    const cfg = vscode.workspace.getConfiguration('cppo', vscode.Uri.file(repo));
+    const bounded = (name: string, fallback: number, min: number, max: number) => {
+      const value = cfg.get<number>(name, fallback);
+      return Number.isFinite(value) ? Math.max(min, Math.min(max, Math.round(value))) : fallback;
+    };
+    return {
+      command: cfg.get<string>('agentTasks.checks', '').trim(),
+      rounds: bounded('agentTasks.checkRounds', 2, 0, 5),
+      minutes: bounded('agentTasks.checkMinutes', 20, 1, 120),
+    };
+  }
+
+  /** Count incoming hops by reason, so check fixes don't consume quota hand-offs. */
+  private lineCount(t: Task, reason: LineReason): number {
+    let count = 0;
+    const seen = new Set<string>();
+    while (t.handedOffFrom && !seen.has(t.id)) {
+      seen.add(t.id);
+      if ((t.lineReason ?? 'quota') === reason) count++;
+      const parent = this.tasks.get(t.handedOffFrom);
+      if (!parent) break;
+      t = parent;
+    }
+    return count;
+  }
+
+  private checkSummary(t: Task): string {
+    const c = t.checks;
+    if (!c) return '';
+    const ticks = '`'.repeat(1 + Math.max(0, ...(c.command.match(/`+/g) ?? []).map((s) => s.length)));
+    const pad = ticks.length > 1 ? ' ' : '';
+    const command = `${ticks}${pad}${c.command}${pad}${ticks}`;
+    if (c.error) return `Checks could not run: ${command} — ${c.error}`;
+    return c.passed
+      ? `Checks passed: ${command} (${Math.round(c.ms / 1000)} s)`
+      : `Checks failed${c.round ? ` after ${c.round} fix round${c.round === 1 ? '' : 's'}` : ''}: ${command} exited ${c.exitCode ?? 'without an exit code'}${c.timedOut ? ' (timed out)' : ''}${t.handedOffTo && this.tasks.get(t.handedOffTo)?.lineReason === 'checks' ? ` — sent back to the worker (task ${t.handedOffTo})` : ''}:`;
+  }
+
+  private checkReport(t: Task): string {
+    return t.checks ? this.checkSummary(t) + (!t.checks.passed && t.checks.tail ? `\n${fence(t.checks.tail)}` : '') : '';
+  }
+
+  private checkHint(t: Task): string {
+    if (this.checksHintShown || (t.checkConfig ?? this.checkSettings(t.repo)).command) return '';
+    this.checksHintShown = true;
+    return 'Tip: set cppo.agentTasks.checks to have CPPO build/test each result before you review it.';
+  }
+
+  private async runChecks(t: Task): Promise<void> {
+    const config = t.checkConfig ??= this.checkSettings(t.repo);
+    t.status = 'running';
+    t.phase = 'checking';
+    t.ended = undefined;
+    t.pid = undefined;
+    t.child = undefined;
+    t.supervisor = process.pid;
+    t.lastAction = `checking: ${config.command}`;
+    t.checks = undefined;
+    this.save(t);
+    this.render();
+    const started = Date.now();
+    const round = this.lineCount(t, 'checks');
+    try {
+      t.checks = await runTaskChecks({
+        id: t.id, repo: t.repo, result: t.result!, dir: t.dir,
+        cacheRoot: path.join(workingRoot(), 'check-cache'),
+        command: config.command, timeoutMs: config.minutes * 60_000, round,
+        cancelled: () => Boolean(t.cancelling),
+        onSpawn: (child) => {
+          t.child = child;
+          t.pid = child.pid;
+          this.save(t);
+          if (t.cancelling) this.kill(t);
+        },
+      });
+    } catch (err) {
+      t.checks = { command: config.command, passed: false, exitCode: null, timedOut: false,
+        ms: Date.now() - started, tail: `Checks could not run: ${(err as Error).message}`, round, error: (err as Error).message };
+    }
+    t.pid = undefined;
+    t.child = undefined;
+    // Keep phase=checking until the result is durable. A restart here rechecks the same commit.
+    this.save(t);
+    await this.completeChecks(t);
+  }
+
+  private async completeChecks(t: Task): Promise<void> {
+    t.phase = undefined;
+    t.status = t.cancelling ? 'cancelled' : 'done';
+    t.ended = Date.now();
+    const c = t.checks;
+    const rounds = t.checkConfig?.rounds ?? 2;
+    // A check that couldn't run (c.error) isn't the worker's to fix: report it instead.
+    t.checkFixPending = Boolean(c && !c.passed && !c.error && c.round < rounds && !t.cancelling && !t.handedOffTo);
+    t.handoffPending = t.checkFixPending;
+    this.save(t);
+    try {
+      if (t.checkFixPending && c) {
+        const task = `${t.task}\n\nThe project's checks failed on your result: \`${c.command}\` exited ${c.exitCode ?? 'without an exit code'}${c.timedOut ? ' (timed out)' : ''}. Output (last part):\n${c.tail}\n` +
+          'Fix the cause (not the checks), keep the intended change, and report what you changed.';
+        const next = await this.start(t.worker, task, {
+          context: t.context, after: t.id, consented: true, handedOffFrom: t.id, lineReason: 'checks',
+          role: t.role, effort: t.effort, team: t.team, minutes: t.minutes, maxTurns: t.maxTurns,
+          tried: t.tried, checks: !t.skipChecks, checkConfig: t.checkConfig,
+          handoffNote: `check fix round ${c.round + 1} of ${rounds}`,
+        });
+        const message = `Task ${t.id}: checks failed — round ${c.round + 1} of ${rounds} on ${this.tasks.get(next.id)?.worker ?? t.worker}`;
+        log(message);
+        void vscode.window.showInformationMessage(message);
+      }
+    } catch (err) {
+      t.report = `${t.report ?? ''}\n\nCheck fix could not start: ${(err as Error).message}`;
+      log(`agent task ${t.id}: check fix could not start — ${(err as Error).message}`);
+    } finally {
+      t.checkFixPending = false;
+      t.handoffPending = false;
+      this.save(t);
+      this.render();
+      for (const w of t.waiters.splice(0)) w();
+      await this.promote();
+    }
   }
 
   /**
@@ -2567,7 +2724,7 @@ export class AgentTasks implements vscode.Disposable {
       if (!t.handoffPending) return `Task ${id} already ${t.status}.`;
       t.cancelling = true;
       this.save(t);
-      return `Cancelled ${id}'s pending quota hand-off; its changes so far are kept.`;
+      return `Cancelled ${id}'s pending continuation; its changes so far are kept.`;
     }
     // Stays "running" until finish() has collected the changes, so wait_task waits for them.
     t.cancelling = true;
@@ -2613,14 +2770,15 @@ export class AgentTasks implements vscode.Disposable {
     const line = this.handoffLine(t);
     if (line.length > 1) {
       if (current.status === 'running' || current.status === 'queued' || current.handoffPending) {
-        return { text: `Task ${id} was handed off to ${current.id} on ${current.worker} (${current.handoffNote ?? current.status}); still running — call wait_task("${id}") again now.` };
+        const checks = line.filter((part) => part.checks).map((part) => `${part.id} on ${part.worker}: ${this.checkReport(part)}`).join('\n\n');
+        return { text: `Task ${id} was handed off to ${current.id} on ${current.worker} (${current.phase ?? current.handoffNote ?? current.status}); still running — call wait_task("${id}") again now.` + (checks ? `\n\n${checks}` : '') };
       }
       const header = line.slice(0, -1).map((part, i) => {
         const minutes = Math.round(((part.ended ?? Date.now()) - part.started) / 60_000);
-        return `${part.id} on ${part.worker}: ${this.quotaDescription(part)} after ${minutes} min${part.quota?.until ? ` (resets ${resetTime(part.quota.until)})` : ''} → ${line[i + 1].id} on ${line[i + 1].worker}`;
+        return `${part.id} on ${part.worker}: ${line[i + 1].lineReason === 'checks' ? 'checks failed' : this.quotaDescription(part)} after ${minutes} min${part.quota?.until ? ` (resets ${resetTime(part.quota.until)})` : ''} → ${line[i + 1].id} on ${line[i + 1].worker}`;
       }).join('\n');
       return {
-        text: `Task ${id}: ${current.status} — quota hand-off line.\n${header}\n\n` + line.map((part) => this.taskResult(part, id, true).text).join('\n\n') +
+        text: `Task ${id}: ${current.status} — continuation line.\n${header}\n\n` + line.map((part) => this.taskResult(part, id, true).text).join('\n\n') +
           `\nReview the diffs; if they should land, call apply_task_changes with task_id "${id}".`,
         isError: current.status === 'failed' && !current.result,
       };
@@ -2634,7 +2792,7 @@ export class AgentTasks implements vscode.Disposable {
       return { text: `Task ${id} is queued${t.after ? ` — it starts when ${t.after} is done` : ' — waiting for a free slot'} — call wait_task again now.` };
     }
     if (t.status === 'running' || t.handoffPending) {
-      return { text: `Task ${id} is still running (${secs} s, ${t.turns} ${t.runner === 'codex' || t.runner === 'google' ? 'steps' : 'turns'}, ${t.toolUses} tool calls; last: ${t.lastAction ?? '—'}). Still running — call wait_task again now; don't report to the user yet.` };
+      return { text: `Task ${id} is still running${t.phase ? ' — checking' : ''} (${secs} s, ${t.turns} ${t.runner === 'codex' || t.runner === 'google' ? 'steps' : 'turns'}, ${t.toolUses} tool calls; last: ${t.lastAction ?? '—'}). Still running — call wait_task again now; don't report to the user yet.` };
     }
     let diff = '';
     if (t.patchFile) {
@@ -2648,6 +2806,8 @@ export class AgentTasks implements vscode.Disposable {
           (t.after ? ` Built on ${t.after}.` : '') + (t.handoffNote ? ` ${t.handoffNote}.` : '') +
           (t.snapshotNote ? `\n${t.snapshotNote}` : ''),
         `\nWorker's report:\n${t.report ?? '(none)'}`,
+        this.checkReport(t),
+        this.checkHint(t),
         t.patchFile
           ? `\nChanges (against ${t.after ? `the result of ${t.after}` : "HEAD + the user's uncommitted changes at start"}):\n${t.stat}\n\n${diff}`
           : '\nNo file changes.',

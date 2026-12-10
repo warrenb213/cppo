@@ -1,0 +1,3 @@
+{
+  "cppo.agentTasks.checks": "npm run check-types"
+}

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.26.0 — 2026-12-09
+
+### Added
+
+- **Verified agent results.** Set `cppo.agentTasks.checks` to your project's build/test command. CPPO runs it in a fresh worktree of the worker's included changes before the lead reviews them, with dependency folders linked in. A failed check goes back to the same worker to fix the cause and keep the intended change; the original task id follows every fix and quota hand-off, and returns each part's check result. Settings are workspace/folder scoped: `checkRounds` allows 2 fix rounds by default (0 = report only), and `checkMinutes` limits each check to 20 minutes. The lead can skip checks per task with `checks: false`.
+- **Checks you can follow.** While checking, tasks stay running and show *checking* in the task list, status hover and transcript. Reports include the command, result, duration and last output; transcripts have a *Checks* section, and `checks.log` keeps up to 2 MB. Cancelling stops checks, and an extension-host restart reruns them from the saved result. Commands get `CPPO_TASK_ID`, `CPPO_REPO`, `CPPO_WORKTREE` and a private, persistent per-repo `CPPO_CHECK_CACHE` for incremental builds. Checks are off until you configure a command: it runs the worker's code on this machine, like testing it yourself would.
+
 ## 1.25.1 — 2026-12-09
 
 ### Fixed
