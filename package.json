@@ -2,7 +2,7 @@
   "name": "cppo",
   "displayName": "CPPO — Claude Parallel Profile Orchestration",
   "description": "Make Claude Code the lead of a multi-model team. The Claude in your chat hands focused questions and real, sandboxed coding work to the other models you use — GLM on Z.ai, GPT through OpenAI Codex, Gemini through Google AI, Claude on your own plan — routes each kind of work by rules you set once, and reviews every change before it reaches your code. Underneath: a different Claude account in each VS Code window, with one shared conversation history.",
-  "version": "1.26.0",
+  "version": "1.29.0",
   "publisher": "BeboutItSolutions",
   "icon": "images/icon.png",
   "repository": {
@@ -64,6 +64,26 @@
     "configuration": {
       "title": "CPPO",
       "properties": {
+        "cppo.briefing.enabled": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "markdownDescription": "Give workers the shared project briefing: working-tree `.cppo/briefing.md`, other runners' root instruction files, configured checks and recent work in this repo."
+        },
+        "cppo.briefing.recentTasks": {
+          "type": "integer",
+          "default": 5,
+          "minimum": 0,
+          "maximum": 10,
+          "scope": "resource",
+          "markdownDescription": "Finished tasks to include in agent briefings from this repo on this host, across windows (0–10). Prefers done/applied tasks, skips cancelled tasks and the current continuation line."
+        },
+        "cppo.briefing.consultations": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "markdownDescription": "Include up to 4 KB of `.cppo/briefing.md` in delegate consultations and cross-reviews. Sent to the provider like other context; keep secrets out. The lead's context takes priority when space is limited."
+        },
         "cppo.agentTasks.maxRunning": {
           "type": "integer",
           "default": 3,
@@ -77,6 +97,12 @@
           "default": "continue",
           "markdownDescription": "When a task's plan runs out (or reaches handoffAtPct), continue it on the next worker of its role that has usage left. Choose stop to stop the run and keep its changes."
         },
+        "cppo.agentTasks.whenPlansUsedUp": {
+          "type": "string",
+          "enum": ["wait", "fail"],
+          "default": "wait",
+          "markdownDescription": "When every candidate for a new agent task is out of quota or at handoffAtPct, wait for the earliest known reset and re-route automatically (up to 3 reset waits), or fail immediately. Missing keys/sign-ins never cause a quota wait. Reset waits survive restarts; the lead can stop when the reset is more than 10 minutes away."
+        },
         "cppo.agentTasks.handoffAtPct": {
           "type": "number",
           "default": 97,
@@ -89,6 +115,18 @@
           "default": "",
           "scope": "resource",
           "markdownDescription": "Shell command to build/test each completed agent result before review (for example `npm run compile`). Empty disables checks. Runs the worker's code on this machine in a fresh worktree; failures go back to the worker to fix."
+        },
+        "cppo.agentTasks.review": {
+          "type": "string",
+          "enum": ["off", "on", "hold"],
+          "default": "off",
+          "scope": "resource",
+          "enumDescriptions": [
+            "Don't cross-review agent task results.",
+            "A worker from another provider reviews each finished task; its findings come with the result.",
+            "Also refuse apply_task_changes when the reviewer found issues until the lead confirms with accept_review."
+          ],
+          "markdownDescription": "Cross-review the combined change after an agent task's quota hand-offs and check fixes finish, before the lead sees it. Prefers another provider from the review role; a different model on the same provider is a last resort. The lead can skip it per task with `review: false`."
         },
         "cppo.agentTasks.checkRounds": {
           "type": "integer",
@@ -120,6 +158,11 @@
       }
     },
     "commands": [
+      {
+        "command": "cppo.editProjectBriefing",
+        "title": "Edit Project Briefing",
+        "category": "CPPO"
+      },
       {
         "command": "cppo.switchAccount",
         "title": "Switch Account for This Window",

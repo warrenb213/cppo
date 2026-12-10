@@ -1027,11 +1027,11 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
       if (!ctx) return undefined;
       // A signed-out `agy -p` doesn't fail: it starts a browser sign-in and hangs. Never launch it signed out.
       if (!(await agySignedIn(ctx))) throw new Error(`Google AI isn't signed in for ${p.name} — sign in under "Edit or Remove a Provider".`);
-      return { runner: 'google', runModel: w.model, settings: {}, secretEnv: {}, google: { ctx, models: p.googleModels ?? [], allowed: p.agentWorkers ?? [] } };
+      return { runner: 'google', runModel: w.model, efforts: w.efforts, settings: {}, secretEnv: {}, google: { ctx, models: p.googleModels ?? [], allowed: p.agentWorkers ?? [] } };
     }
     if (isCodex(p)) {
       const codex = await this.codexContext(p.id);
-      return codex ? { runner: 'codex', runModel: w.model, settings: {}, secretEnv: {}, codex } : undefined;
+      return codex ? { runner: 'codex', runModel: w.model, efforts: w.efforts, settings: {}, secretEnv: {}, codex } : undefined;
     }
     if (p.extraModels?.includes(w.model)) return undefined; // translated models need the proxy; not for agent tasks
     const key = await this.keyFor(p.id);
@@ -1043,6 +1043,7 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
       Object.values(p.models ?? {}).find((m) => m && m.replace(/(\[1m\])+$/i, '') === w.model) ?? w.model;
     return {
       runModel,
+      efforts: w.efforts,
       settings: { ...s.top, env },
       secretEnv: { ANTHROPIC_AUTH_TOKEN, ANTHROPIC_API_KEY },
       ...(ANTHROPIC_API_KEY && { approveKeyTail: ANTHROPIC_API_KEY.trim().slice(-20) }),

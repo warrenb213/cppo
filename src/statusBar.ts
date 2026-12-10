@@ -234,6 +234,7 @@ export class StatusBarManager implements vscode.Disposable {
           : '',
         workers.length ? '[$(graph) Usage](command:cppo.showUsage "How much of each worker provider\'s plan is used")' : '',
         workers.length ? '[$(type-hierarchy) Orchestration](command:cppo.showOrchestration "Which models serve which work, at what effort, with what fallbacks")' : '',
+        workers.length ? '[$(edit) Project briefing](command:cppo.editProjectBriefing "Edit the project notes shared with workers")' : '',
         unique.length > 0
           ? '[$(trash) Forget…](command:cppo.removeProfile "Sign the account out and remove it from the list")'
           : '',

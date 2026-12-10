@@ -21,6 +21,7 @@ import { log, showLog } from './log';
 import { RESTART_COMMAND, restartExtensionHost } from './restart';
 import { blockedByUnmarked, otherCopies, ownGeneration, stepAside, suggestRemoving } from './copies';
 import { startLease } from './lease';
+import { editProjectBriefing } from './projectRepo';
 
 /**
  * Everything this extension does rests on Linux semantics that we verified:
@@ -231,6 +232,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     cmd('cppo.addProvider', () => providers.addInteractive()),
     cmd('cppo.editProvider', () => providers.editInteractive()),
     cmd('cppo.showAgentTasks', () => agentTasks.showInteractive()),
+    cmd('cppo.editProjectBriefing', () => editProjectBriefing()),
     // The account hover links each task and worker to its transcripts.
     cmd('cppo.showAgentTaskTranscript', (id?: string) => (id ? transcripts.openTask(id) : transcripts.pick())),
     cmd('cppo.showWorkerTranscripts', (worker?: string) => transcripts.pick(worker)),
@@ -324,6 +326,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       blocked: (worker) => workers.blocked(worker),
       next: (role, exclude) => workers.next(role, exclude),
       pressure: (worker, scopes) => workers.pressure(worker, scopes),
+      routeTask: (args) => workers.routeTask(args),
+      reviewChange: (req) => workers.reviewChange(req),
     }
   );
   const workers: DelegateServer = new DelegateServer(providers, () => providers.ownConfigDir(), agentTasks);

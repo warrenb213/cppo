@@ -3,8 +3,9 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as crypto from 'crypto';
 import { execFile, execFileSync, spawn, ChildProcess } from 'child_process';
-import type { TaskView } from './handoff';
+import { distantReset, type TaskView } from './handoff';
 import { workingRoot } from './workdir';
+import { WorkerHistory, taskRecord } from './workerStats';
 import { log } from './log';
 import { MCP_CALL_TIMEOUT_MS } from './delegate';
 import { claudeShellArgs } from './cli';
@@ -15,6 +16,8 @@ import { clampEffort, Effort } from './roles';
 import { jsonLines, readMemberLog, saveMemberLog } from './memberLogs';
 import { killSession, LIMIT_SNIPPET, sessionPids } from './proc';
 import { CheckResult, linkDependencies, runTaskChecks } from './taskChecks';
+import { BriefingSummary, briefingSummary, clipBriefing } from './briefing';
+import { projectBriefing, workspaceRepoRoot } from './projectRepo';
 
 /**
  * Agent tasks: a worker that does real work, not just answers.
@@ -52,6 +55,8 @@ export interface AgentRunSpec {
   google?: { ctx: AgyContext; models: AgyModel[]; allowed: string[] };
   /** The model id the runner should use, as the provider names it (e.g. "glm-5.3[1m]", "gpt-6.1-sol"). */
   runModel: string;
+  /** Reasoning levels supported by this worker's model. */
+  efforts?: string[];
   /** settings.json for the run — no secrets. */
   settings: Record<string, unknown>;
   /** Secret env (the provider key), passed to the process only. */
@@ -69,7 +74,44 @@ export interface QuotaHooks {
   next(role: string, exclude: string[]): Promise<{ worker: string; effort?: Effort; note: string } | undefined>;
   /** Forced usage read of this provider alone; the fullest matching plan window. */
   pressure(workerId: string, scopes?: string[]): Promise<{ pct: number; label: string; resetsAt?: number; scope?: string } | undefined>;
+  /** Re-run routing after a plan reset (not a cached worker choice). */
+  routeTask(args: { role?: string; worker?: string }): Promise<{ worker?: string; effort?: Effort; role?: string; waitUntil?: number; waitReason?: string; error?: string }>;
+  /** Review the finished continuation line through the review role. */
+  reviewChange(req: ReviewRequest): Promise<ReviewResponse>;
 }
+
+export interface ReviewRequest {
+  worker: string;
+  task: string;
+  /** What the lead gave the worker besides the task (requirements, code to use). */
+  context?: string;
+  report?: string;
+  checks?: string;
+  stat: string;
+  diff: string;
+  taskId: string;
+}
+
+export type ReviewResponse = {
+  reviewer: string; provider?: string; sameProvider: boolean;
+  verdict: 'clean' | 'issues' | 'unclear'; text: string; ms: number; notes: string[];
+} | { error: string; notes: string[] };
+
+type ReviewMode = 'off' | 'on' | 'hold';
+interface TaskReview {
+  mode: Exclude<ReviewMode, 'off'>;
+  reviewer?: string;
+  provider?: string;
+  sameProvider?: boolean;
+  verdict?: 'clean' | 'issues' | 'unclear';
+  text?: string;
+  error?: string;
+  notes?: string[];
+  ms: number;
+  at: number;
+}
+
+const REVIEW_HOLD = 'Hold: apply_task_changes will refuse until you pass accept_review: true after weighing these findings.';
 
 /** Plan exhaustion, rather than a transient request/minute rate limit. Only trust relative resets. */
 export function quotaInfo(text: string, now = Date.now()): { until?: number } | undefined {
@@ -110,6 +152,8 @@ interface Task {
   /** Explicitly allowed to coordinate several agents on the same plan and worktree. */
   team?: boolean;
   teamMembers?: number;
+  /** Metadata for the exact prompt background saved in dir/briefing.md. */
+  briefing?: BriefingSummary;
   /** Persisted so a re-adopted Codex team can collect usage and remove its rollouts. */
   codexHome?: string;
   codexThreadId?: string;
@@ -127,6 +171,8 @@ interface Task {
   base: string;
   worktree: string;
   started: number;
+  /** Actual launch time; null means never launched, undefined is a legacy record. */
+  launched?: number | null;
   ended?: number;
   child?: ChildProcess;
   /** Session leader of the run (the exec'd trampoline): what kill() and liveness use. */
@@ -145,9 +191,11 @@ interface Task {
   /** Why this successor was started; older saved successors were quota hand-offs. */
   lineReason?: LineReason;
   skipChecks?: boolean;
+  skipReview?: boolean;
   checkConfig?: CheckConfig;
-  phase?: 'checking';
+  phase?: 'checking' | 'reviewing';
   checks?: CheckResult;
+  review?: TaskReview;
   /** Persist the gap between recording a failed check and linking its fix successor. */
   checkFixPending?: boolean;
   tried?: string[];
@@ -197,7 +245,18 @@ interface Task {
   /** Started for a role (roles.ts), at this effort. */
   role?: string;
   effort?: Effort;
+  /** The lead's override survives routing and continuations. */
+  explicitEffort?: Effort;
   applied?: boolean;
+  recorded?: boolean;
+  waitUntil?: number;
+  waitReason?: string;
+  resetWaits?: number;
+  routeWorker?: string;
+  /** Reset elapsed, but routing may still be waiting on a predecessor or slot. */
+  resetRoutePending?: boolean;
+  /** The run ended; its continuation/check decision is not yet durable. */
+  outcomePending?: boolean;
   waiters: Array<() => void>;
   // ── Runtime-only (never in task.json) ─────────────────────────────────────
   /** Live Codex rollout discovery is shared by successive transcript refreshes. */
@@ -207,6 +266,7 @@ interface Task {
   wall?: NodeJS.Timeout;
   idle?: NodeJS.Timeout;
   quotaWatch?: NodeJS.Timeout;
+  resetTimer?: NodeJS.Timeout;
   quotaChecking?: boolean;
   handoffPending?: boolean;
   /** Stop Google's idle swarm monitor after a result, without cancelling the task. */
@@ -832,7 +892,7 @@ function codexMembers(t: Task, events: CodexEvent[]): Map<string, TranscriptMemb
   const now = Date.now();
   if (t.codexHome && t.codexThreadId && (!t.codexMemberLogs || (t.status === 'running' && now - t.codexMemberLogs.scanned >= 10_000))) {
     const paths = t.codexMemberLogs?.paths ?? new Map<string, string>();
-    for (const found of findCodexTeamRollouts(t.codexHome, t.codexThreadId, t.started)) {
+    for (const found of findCodexTeamRollouts(t.codexHome, t.codexThreadId, t.launched ?? t.started)) {
       if (found.id !== t.codexThreadId) paths.set(found.id, found.file);
     }
     t.codexMemberLogs = { scanned: now, paths };
@@ -902,6 +962,7 @@ export class AgentTasks implements vscode.Disposable {
   /** Above 0 while a saved log is replayed: render() and kill() are held back until it ends. */
   private replaying = 0;
   private checksHintShown = false;
+  private readonly history = new WorkerHistory(workingRoot());
   /** Raising the limit starts queued tasks at once. */
   private readonly configWatch = vscode.workspace.onDidChangeConfiguration((e) => {
     if (e.affectsConfiguration('cppo.agentTasks.maxRunning')) void this.promote();
@@ -917,6 +978,7 @@ export class AgentTasks implements vscode.Disposable {
     private readonly onTaskDone?: (worker: string, inTok: number, outTok: number) => void,
     private readonly quota?: QuotaHooks
   ) {
+    try { this.history.backfill(this.root()); } catch (err) { log(`worker history: ${err}`); }
     this.restore();
     void Promise.resolve().then(() => this.reconcileRestored()).catch((err) => log(`agent tasks: restoring after a restart failed — ${(err as Error).message}`));
     this.prune();
@@ -928,7 +990,8 @@ export class AgentTasks implements vscode.Disposable {
     if (!t) return undefined;
     return {
       id, worker: t.worker, status: t.handoffPending ? 'running' : t.status,
-      minutes: Math.round(((t.ended ?? Date.now()) - t.started) / 60_000),
+      minutes: Math.round(((t.ended ?? Date.now()) - (t.launched ?? t.started)) / 60_000),
+      ...this.resetWait(t),
       turns: t.turns, lastAction: t.lastAction, files: t.files?.length ?? 0, applied: Boolean(t.applied),
     };
   }
@@ -955,6 +1018,51 @@ export class AgentTasks implements vscode.Disposable {
     return line[line.length - 1];
   }
 
+  /** Include the current tail of each predecessor while a task is queued behind it. */
+  private waitChain(t: Task): Task[] {
+    const chain: Task[] = [];
+    const seen = new Set<string>();
+    while (!seen.has(t.id)) {
+      chain.push(t);
+      seen.add(t.id);
+      const pred = t.status === 'queued' && t.after ? this.tasks.get(t.after) : undefined;
+      if (!pred) break;
+      t = this.latest(pred);
+    }
+    return chain;
+  }
+
+  private resetWait(t: Task): Pick<TaskView, 'waitUntil' | 'waitReason'> {
+    const waiting = this.waitChain(t).filter((part) => part.status === 'queued' && part.waitUntil && part.waitUntil > Date.now())
+      .sort((a, b) => b.waitUntil! - a.waitUntil!)[0];
+    return waiting ? {
+      waitUntil: waiting.waitUntil,
+      waitReason: (waiting.id !== t.id ? `waiting for task ${waiting.id}: ` : '') + (waiting.waitReason ?? 'plan quota reset'),
+    } : {};
+  }
+
+  /** Repair the crash gap after saving a successor but before linking its predecessor. */
+  private linkSuccessor(t: Task): boolean {
+    const id = t.handedOffTo ?? [...this.tasks.values()].find((part) => part.handedOffFrom === t.id)?.id;
+    if (!id) return false;
+    t.handedOffTo = id;
+    t.outcomePending = false;
+    this.save(t);
+    return true;
+  }
+
+  /** The entire automatic continuation line, even when called with its last part. */
+  private continuationLine(t: Task): Task[] {
+    const seen = new Set<string>();
+    while (t.handedOffFrom && !seen.has(t.id)) {
+      seen.add(t.id);
+      const parent = this.tasks.get(t.handedOffFrom);
+      if (!parent) break;
+      t = parent;
+    }
+    return this.handoffLine(t);
+  }
+
   private handoffLabel(t: Task): string {
     return (t.handedOffTo ? ` → handed off to ${t.handedOffTo}` : '') +
       (t.handedOffFrom ? ` ← from ${t.handedOffFrom} (${t.lineReason ?? 'quota'})` : '') +
@@ -976,14 +1084,17 @@ export class AgentTasks implements vscode.Disposable {
     return {
       v: 1,
       id: t.id, owner: t.owner, worker: t.worker, task: t.task, context: t.context, after: t.after, result: t.result,
-      team: t.team, teamMembers: t.teamMembers, codexHome: t.codexHome, codexThreadId: t.codexThreadId,
+      team: t.team, teamMembers: t.teamMembers, briefing: t.briefing, codexHome: t.codexHome, codexThreadId: t.codexThreadId,
       codexTeamUsage: t.codexTeamUsage,
-      status: t.status, repo: t.repo, base: t.base, worktree: t.worktree, started: t.started, ended: t.ended,
-      minutes: t.minutes, maxTurns: t.maxTurns, role: t.role, effort: t.effort, runner: t.runner, model: t.model,
+      status: t.status, repo: t.repo, base: t.base, worktree: t.worktree, started: t.started, launched: t.launched, ended: t.ended,
+      minutes: t.minutes, maxTurns: t.maxTurns, role: t.role, effort: t.effort, explicitEffort: t.explicitEffort, runner: t.runner, model: t.model,
       pid: t.pid, supervisor: t.supervisor, links: t.links, snapshotNote: t.snapshotNote, error: t.error,
       runnerError: t.runnerError, quota: t.quota, handedOffTo: t.handedOffTo, handedOffFrom: t.handedOffFrom,
       tried: t.tried, handoffNote: t.handoffNote, lineReason: t.lineReason,
       skipChecks: t.skipChecks, checkConfig: t.checkConfig, phase: t.phase, checks: t.checks, checkFixPending: t.checkFixPending,
+      skipReview: t.skipReview, review: t.review,
+      recorded: t.recorded, waitUntil: t.waitUntil, waitReason: t.waitReason, resetWaits: t.resetWaits, routeWorker: t.routeWorker,
+      resetRoutePending: t.resetRoutePending, outcomePending: t.outcomePending,
       cancelling: t.cancelling, applied: t.applied, report: t.report, files: t.files, stat: t.stat,
       sideEffects: t.sideEffects, patchFile: t.patchFile, costUsd: t.costUsd, inTok: t.inTok, outTok: t.outTok,
       turns: t.turns, toolUses: t.toolUses, lastText: t.lastText, lastAction: t.lastAction,
@@ -1029,6 +1140,7 @@ export class AgentTasks implements vscode.Disposable {
     } catch {
       return;
     }
+    const keep = this.neededByQueued();
     for (const name of names) {
       const dir = path.join(this.root(), name);
       const j = this.readState(dir);
@@ -1036,7 +1148,8 @@ export class AgentTasks implements vscode.Disposable {
       // Another window's task, an unknown shape or a task older than KEEP_DAYS: not ours to load.
       if (j.owner !== this.owner) continue;
       const started = typeof j.started === 'number' ? j.started : 0;
-      if (Date.now() - started > KEEP_DAYS * 86_400_000) continue;
+      const launched = typeof j.launched === 'number' ? j.launched : j.launched === null || j.status === 'queued' ? null : undefined;
+      if (Date.now() - (launched ?? started) > KEEP_DAYS * 86_400_000 && j.status !== 'queued' && !keep.has(name)) continue;
       const status = (['queued', 'running', 'done', 'failed', 'cancelled'] as const).includes(j.status as Status) ? (j.status as Status) : 'failed';
       if (status === 'queued' || status === 'running') {
         if (typeof j.repo !== 'string' || typeof j.base !== 'string' || typeof j.worktree !== 'string' || typeof j.minutes !== 'number') continue;
@@ -1061,6 +1174,7 @@ export class AgentTasks implements vscode.Disposable {
         base: typeof j.base === 'string' ? j.base : '',
         worktree: typeof j.worktree === 'string' ? j.worktree : '',
         started: started || Date.now(),
+        launched,
         ended: typeof j.ended === 'number' ? j.ended : undefined,
         pid: typeof j.pid === 'number' ? j.pid : undefined,
         supervisor: typeof j.supervisor === 'number' ? j.supervisor : undefined,
@@ -1076,9 +1190,11 @@ export class AgentTasks implements vscode.Disposable {
         handedOffFrom: typeof j.handedOffFrom === 'string' ? j.handedOffFrom : undefined,
         lineReason: j.lineReason === 'checks' ? 'checks' : j.handedOffFrom ? 'quota' : undefined,
         skipChecks: j.skipChecks === true,
+        skipReview: j.skipReview === true,
         checkConfig: j.checkConfig && typeof (j.checkConfig as CheckConfig).command === 'string' ? j.checkConfig as CheckConfig : undefined,
-        phase: j.phase === 'checking' ? 'checking' : undefined,
+        phase: j.phase === 'checking' || j.phase === 'reviewing' ? j.phase : undefined,
         checks: j.checks && typeof (j.checks as CheckResult).command === 'string' && typeof (j.checks as CheckResult).passed === 'boolean' ? j.checks as CheckResult : undefined,
+        review: j.review && ['on', 'hold'].includes((j.review as TaskReview).mode) && typeof (j.review as TaskReview).ms === 'number' && typeof (j.review as TaskReview).at === 'number' ? j.review as TaskReview : undefined,
         checkFixPending: j.checkFixPending === true,
         handoffPending: j.checkFixPending === true,
         tried: Array.isArray(j.tried) ? j.tried.filter((x): x is string => typeof x === 'string') : undefined,
@@ -1118,7 +1234,16 @@ export class AgentTasks implements vscode.Disposable {
         googleText: new Map(),
         role: typeof j.role === 'string' ? j.role : undefined,
         effort: typeof j.effort === 'string' ? (j.effort as Effort) : undefined,
+        explicitEffort: typeof j.explicitEffort === 'string' ? (j.explicitEffort as Effort) : undefined,
         applied: j.applied === true,
+        briefing: this.readBriefingSummary(j.briefing),
+        recorded: j.recorded === true,
+        waitUntil: typeof j.waitUntil === 'number' ? j.waitUntil : undefined,
+        waitReason: typeof j.waitReason === 'string' ? j.waitReason : undefined,
+        resetWaits: typeof j.resetWaits === 'number' ? j.resetWaits : undefined,
+        routeWorker: typeof j.routeWorker === 'string' ? j.routeWorker : undefined,
+        resetRoutePending: j.resetRoutePending === true,
+        outcomePending: j.outcomePending === true,
         waiters: [],
       };
       t.savedJson = JSON.stringify(this.stateOf(t));
@@ -1127,10 +1252,7 @@ export class AgentTasks implements vscode.Disposable {
     // start() saves the successor before its predecessor's link. Repair that small restart gap.
     for (const t of this.tasks.values()) {
       const pred = t.handedOffFrom ? this.tasks.get(t.handedOffFrom) : undefined;
-      if (pred && !pred.handedOffTo) {
-        pred.handedOffTo = t.id;
-        this.save(pred);
-      }
+      if (pred) this.linkSuccessor(pred);
     }
   }
 
@@ -1145,19 +1267,29 @@ export class AgentTasks implements vscode.Disposable {
     for (const t of [...this.tasks.values()]) {
       // Task state survives a host restart; restore its still-live plan block as well.
       if (t.quota?.until && t.quota.until > Date.now()) await this.quota?.exhausted(t.worker, t.quota.until, t.quota.message, t.quota.scopes);
-      if (t.phase === 'checking' || t.checkFixPending) {
+      if (t.phase === 'checking' || t.phase === 'reviewing' || t.checkFixPending) {
         if (t.supervisor && t.supervisor !== process.pid) {
           try { process.kill(t.supervisor, 0); continue; } catch { /* take over */ }
         }
-        // The previous check may still be alive, including its children. Stop it before removing its checkout.
+        // A previous check may still be alive, including its children. Stop it before removing its checkout.
         if (t.pid) killSession(t.pid, 'SIGKILL');
         t.pid = undefined;
         t.supervisor = process.pid;
-        if (t.phase === 'checking') void this.runChecks(t).catch((err) => log(`agent task ${t.id}: checks recovery failed — ${err}`));
+        if (t.phase === 'reviewing') void this.runReview(t, t.review?.mode ?? 'on').catch((err) => log(`agent task ${t.id}: review recovery failed — ${err}`));
+        else if (t.phase === 'checking') void this.runChecks(t).catch((err) => log(`agent task ${t.id}: checks recovery failed — ${err}`));
         else void this.completeChecks(t);
         continue;
       }
       if (t.status === 'done' || t.status === 'failed' || t.status === 'cancelled') {
+        if (t.outcomePending) {
+          if (t.supervisor && t.supervisor !== process.pid) {
+            try { process.kill(t.supervisor, 0); continue; } catch { /* take over */ }
+          }
+          t.supervisor = process.pid;
+          void this.completeRun(t).catch((err) => log(`agent task ${t.id}: finish recovery failed — ${err}`));
+          continue;
+        }
+        this.recordFinal(t);
         if (t.patchFile && !fs.existsSync(t.patchFile)) {
           t.patchFile = undefined;
           t.result = t.base || t.result;
@@ -1165,13 +1297,17 @@ export class AgentTasks implements vscode.Disposable {
         }
         continue;
       }
-      if (t.status === 'queued') continue; // promote() below starts it
+      if (t.status === 'queued') {
+        if (t.waitUntil) this.armReset(t);
+        continue; // promote() below starts it
+      }
       if (!t.pid || !fs.existsSync(t.worktree)) {
         // A task from before runs survived restarts: its worktree went with the old host.
         t.status = 'failed';
         t.error ??= 'its worktree is gone — the extension host stopped before agent tasks survived restarts';
         t.ended = Date.now();
         this.save(t);
+        this.recordFinal(t);
         log(`agent task ${t.id}: not re-attached — ${t.error}`);
         continue;
       }
@@ -1200,7 +1336,7 @@ export class AgentTasks implements vscode.Disposable {
         } catch {
           /* no log yet */
         }
-        if (!(t.runner === 'google' && t.team && t.googleResult)) this.armWatchers(t, t.started + t.minutes * 60_000 - Date.now());
+        if (!(t.runner === 'google' && t.team && t.googleResult)) this.armWatchers(t, (t.launched ?? t.started) + t.minutes * 60_000 - Date.now());
         this.watch(t);
         this.stopGoogleAfterResult(t);
         // The old host may have exited between saving a proactive stop and killing its runner.
@@ -1258,15 +1394,42 @@ export class AgentTasks implements vscode.Disposable {
     return Buffer.byteLength(text, 'utf-8');
   }
 
-  /** Task folders (patch + log) older than KEEP_DAYS go, with any worktree they still hold. */
-  private prune(): void {
+  /**
+   * Tasks a queued task still builds on (its `after` and `handedOffFrom`, transitively): a task
+   * waiting for a weekly reset needs its finished predecessor's result and line beyond KEEP_DAYS.
+   */
+  private neededByQueued(): Set<string> {
+    const states = new Map<string, Record<string, unknown>>();
     try {
       for (const name of fs.readdirSync(this.root())) {
+        const j = this.readState(path.join(this.root(), name));
+        if (j) states.set(name, j);
+      }
+    } catch { /* nothing yet */ }
+    const keep = new Set<string>();
+    const visit = (id: unknown) => {
+      if (typeof id !== 'string' || keep.has(id) || !states.has(id)) return;
+      keep.add(id);
+      const j = states.get(id)!;
+      visit(j.after);
+      visit(j.handedOffFrom);
+    };
+    for (const j of states.values()) if (j.status === 'queued') { visit(j.after); visit(j.handedOffFrom); }
+    return keep;
+  }
+
+  /** Old task folders go, except queued tasks and the tasks they build on (dependents of weekly reset waits). */
+  private prune(): void {
+    try {
+      const keep = this.neededByQueued();
+      for (const name of fs.readdirSync(this.root())) {
         const dir = path.join(this.root(), name);
-        if (Date.now() - fs.statSync(dir).mtimeMs > KEEP_DAYS * 86_400_000) {
+        const j = this.readState(dir);
+        const ageFrom = typeof j?.launched === 'number' ? j.launched : fs.statSync(dir).mtimeMs;
+        if (Date.now() - ageFrom > KEEP_DAYS * 86_400_000) {
           // A worktree the old dispose() would have removed: take it out of the
           // user's repo before the task dir that names it disappears.
-          const j = this.readState(dir);
+          if (j?.status === 'queued' || keep.has(name)) continue;
           const repo = typeof j?.repo === 'string' ? j.repo : undefined;
           for (const worktree of [path.join(dir, 'worktree'), path.join(dir, 'check')]) {
             if (!fs.existsSync(worktree) || !repo) continue;
@@ -1300,13 +1463,13 @@ export class AgentTasks implements vscode.Disposable {
     const lines = all.slice(0, max).map((t) => {
       const name = `[${md(t.worker.split('/').pop() ?? t.worker)}](command:cppo.showAgentTaskTranscript?${encodeURIComponent(JSON.stringify([t.id]))} "Open its transcript")`;
       const what = md(t.task.length > 70 ? `${t.task.slice(0, 70)}…` : t.task) + md(this.handoffLabel(t));
-      const secs = Math.round(((t.ended ?? Date.now()) - t.started) / 1000);
+      const secs = Math.round(((t.ended ?? Date.now()) - (t.launched ?? t.started)) / 1000);
       const time = secs < 120 ? `${secs} s` : `${Math.round(secs / 60)} min`;
       switch (t.status) {
         case 'queued':
-          return `$(clock) **${name}** · queued${t.after ? ` after ${t.after}` : ''} — ${what}`;
+          return `$(clock) **${name}** · ${this.waiting(t) || 'queued'}${t.after ? ` after ${t.after}` : ''} — ${what}`;
         case 'running':
-          return `$(sync~spin) **${name}** · ${t.phase ? 'checking · ' : ''}${t.turns} ${t.runner === 'codex' || t.runner === 'google' ? 'steps' : 'turns'} · ${time}${t.lastAction ? ` · \`${t.lastAction.slice(0, 60).replace(/`/g, "'")}\`` : ''} — ${what}`;
+          return `$(sync~spin) **${name}** · ${t.phase ? `${t.phase} · ` : ''}${t.turns} ${t.runner === 'codex' || t.runner === 'google' ? 'steps' : 'turns'} · ${time}${t.lastAction ? ` · \`${t.lastAction.slice(0, 60).replace(/`/g, "'")}\`` : ''} — ${what}`;
         case 'done':
           return `$(check) **${name}** · done in ${time} · ${t.files?.length ?? 0} file${t.files?.length === 1 ? '' : 's'} changed${t.applied ? ' · **applied**' : t.files?.length ? ' · not applied' : ''} — ${what}`;
         default:
@@ -1320,10 +1483,10 @@ export class AgentTasks implements vscode.Disposable {
   }
 
   /** This window's tasks, newest first (the transcript pickers). */
-  list(): Array<{ id: string; worker: string; status: Status; task: string; started: number; files: number; applied: boolean; team: boolean }> {
+  list(): Array<{ id: string; worker: string; status: Status; task: string; started: number; files: number; applied: boolean; team: boolean; waitUntil?: number; waitReason?: string }> {
     return [...this.tasks.values()]
       .sort((a, b) => b.started - a.started)
-      .map((t) => ({ id: t.id, worker: t.worker, status: t.status, task: t.task, started: t.started, files: t.files?.length ?? 0, applied: Boolean(t.applied), team: Boolean(t.team) }));
+      .map((t) => ({ id: t.id, worker: t.worker, status: t.status, waitUntil: t.waitUntil, waitReason: t.waitReason, task: t.task, started: t.started, files: t.files?.length ?? 0, applied: Boolean(t.applied), team: Boolean(t.team) }));
   }
 
   /**
@@ -1341,10 +1504,10 @@ export class AgentTasks implements vscode.Disposable {
       .slice(0, 30)
       .map((t) => {
         const steps = t.runner === 'codex' || t.runner === 'google' ? 'steps' : 'turns';
-        const ago = Math.max(0, Math.round((Date.now() - t.started) / 60_000));
+        const ago = Math.max(0, Math.round((Date.now() - (t.launched ?? t.started)) / 60_000));
         const ended = t.status !== 'running' && t.status !== 'queued';
         const applied = ended && t.files?.length ? (t.applied ? ' · applied' : ' · not applied') : '';
-        return `${t.id} · ${t.worker}${t.team ? ' · team' : ''} · ${t.handoffPending ? 'running' : t.status}${t.phase ? ' · checking' : ''}${this.handoffLabel(t)} · started ${ago} min ago · ${t.turns} ${steps} · ${t.files?.length ?? 0} files${applied} — "${t.task.slice(0, 80).replace(/\s+/g, ' ')}"`;
+        return `${t.id} · ${t.worker}${t.team ? ' · team' : ''} · ${t.handoffPending ? 'running' : this.waiting(t) || t.status}${t.phase ? ` · ${t.phase}` : ''}${this.handoffLabel(t)} · started ${ago} min ago · ${t.turns} ${steps} · ${t.files?.length ?? 0} files${applied} — "${t.task.slice(0, 80).replace(/\s+/g, ' ')}"`;
       });
     if (!rows.length) return filter ? `No ${filter} tasks in this window.` : 'No tasks in this window yet — start_task begins one.';
     return rows.join('\n') + '\n(running: call wait_task; finished and not applied: review with wait_task, then apply_task_changes)';
@@ -1354,12 +1517,12 @@ export class AgentTasks implements vscode.Disposable {
   transcript(id: string): string | undefined {
     const t = this.tasks.get(id);
     if (!t) return undefined;
-    const secs = Math.round(((t.ended ?? Date.now()) - t.started) / 1000);
+    const secs = Math.round(((t.ended ?? Date.now()) - (t.launched ?? t.started)) / 1000);
     const out: string[] = [
       `# Agent task ${t.id} · ${t.worker}`,
       [
-        `**Status:** ${t.handoffPending ? 'running' : t.status}${t.phase ? ' · checking' : ''}${t.applied ? ' (applied)' : ''}`,
-        `**Started:** ${new Date(t.started).toLocaleString()} · ${secs < 120 ? `${secs} s` : `${Math.round(secs / 60)} min`}`,
+        `**Status:** ${t.handoffPending ? 'running' : this.waiting(t) || t.status}${t.phase ? ` · ${t.phase}` : ''}${t.applied ? ' (applied)' : ''}`,
+        `**Started:** ${new Date(t.launched ?? t.started).toLocaleString()} · ${secs < 120 ? `${secs} s` : `${Math.round(secs / 60)} min`}`,
         t.model ? `**Run by:** ${t.runner === 'google' ? 'Google AI (Antigravity, edit-only)' : t.runner === 'codex' ? 'Codex' : 'Claude Code'} on ${t.model}${t.effort ? `, effort ${t.effort}` : ''}${t.role ? ` · role ${t.role}` : ''}${t.team ? ' · team' : ''}` : '',
         `**Limits:** ${t.minutes} min, ${t.maxTurns} ${t.runner === 'codex' || t.runner === 'google' ? 'steps' : 'turns'}`,
         `**${t.runner === 'codex' || t.runner === 'google' ? 'Steps' : 'Turns'}:** ${t.turns} · **tool uses:** ${t.toolUses}${t.inTok !== undefined ? ` · **tokens:** ${t.inTok.toLocaleString('en-US')} in / ${(t.outTok ?? 0).toLocaleString('en-US')} out` : ''}`,
@@ -1370,6 +1533,7 @@ export class AgentTasks implements vscode.Disposable {
       fence(t.task),
       t.context ? details('Context', fence(t.context)) : '',
       t.snapshotNote ? `_${t.snapshotNote}_` : '',
+      ...this.briefingTranscript(t),
       '## Run',
     ];
     let log = '';
@@ -1408,25 +1572,61 @@ export class AgentTasks implements vscode.Disposable {
     if (other.length) out.push(details('Other output', fence(clip(other.join('\n'), 3000))));
     out.push(...teamTranscript(members));
     if (t.report) out.push('## Report', t.report.trim());
-    if (t.phase || t.checks) out.push('## Checks',
+    if (t.phase === 'checking' || t.checks) out.push('## Checks',
       fence(t.checks?.command ?? t.checkConfig?.command ?? '', 'sh'),
-      t.phase ? '_Checking…_' : this.checkSummary(t),
+      t.phase === 'checking' ? '_Checking…_' : this.checkSummary(t),
       t.checks ? `Duration: ${Math.round(t.checks.ms / 1000)} s · fix round ${t.checks.round}` : '',
       t.checks?.tail ? details('Output (last part)', fence(t.checks.tail)) : '');
+    const reviewed = this.latest(t);
+    if (reviewed.phase === 'reviewing' || reviewed.review) out.push('## Cross-review',
+      reviewed.phase === 'reviewing' ? '_Reviewing…_' : this.reviewReport(reviewed),
+      reviewed.phase !== 'reviewing' && reviewed.review ? `Duration: ${Math.round(reviewed.review.ms / 1000)} s` : '');
     if (t.stat) out.push('## Changes', fence(t.stat), t.patchFile ? `Patch: \`${t.patchFile}\`` : '');
     if (t.sideEffects?.length) out.push(`_Left out as side effects of commands: ${t.sideEffects.slice(0, 20).join(', ')}${t.sideEffects.length > 20 ? ', …' : ''}_`);
     if (t.status === 'running') out.push('---', '_Still running — this view updates as it goes._');
     return out.filter(Boolean).join('\n\n') + '\n';
   }
 
-  /** The repository a task works on: the window's first folder's git top level. */
-  private async repoRoot(): Promise<string> {
-    const folder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-    if (!folder) throw new Error('This window has no folder open.');
+  private readBriefingSummary(value: unknown): BriefingSummary | undefined {
+    const b = value as BriefingSummary | undefined;
+    return b && Number.isFinite(b.bytes) && Array.isArray(b.parts) &&
+      b.parts.every((p) => p && typeof p.name === 'string' && Number.isFinite(p.bytes)) ? b : undefined;
+  }
+
+  private briefingTranscript(t: Task): string[] {
+    if (!t.briefing) return [];
+    let text = '';
+    try { text = fs.readFileSync(path.join(t.dir, 'briefing.md'), 'utf8'); } catch { /* Metadata still shows what was sent. */ }
+    return ['## Briefing', details(`${(t.briefing.bytes / 1024).toFixed(1)} KB of project background`,
+      t.briefing.parts.map((p) => `- ${p.name}: ${p.bytes} bytes`).join('\n') + '\n\n' + fence(clipBriefing(text, 4 * 1024)))];
+  }
+
+  /** Also called at launch: queued tasks and every continuation pick up the latest working-tree notes. */
+  private prepareBriefing(t: Task, local: (s: string) => string = (s) => s): string {
+    const file = path.join(t.dir, 'briefing.md');
     try {
-      return (await git(folder, ['rev-parse', '--show-toplevel'])).trim();
-    } catch {
-      throw new Error(`${folder} is not in a git repository — agent tasks work on a worktree of one.`);
+      const built = projectBriefing(t.repo, t.runner, {
+        checks: t.skipChecks ? '' : t.checkConfig?.command,
+        // Before the first save, the new record isn't on disk yet; seed with its predecessor.
+        excludeTaskId: t.handedOffFrom ?? t.after ?? t.id,
+      });
+      if (!built.text) {
+        if (t.briefing) fs.rmSync(file, { force: true });
+        t.briefing = undefined;
+        return '';
+      }
+      // The saved copy and its recorded size are what the worker is sent, worktree paths included.
+      const text = local(built.text);
+      fs.writeFileSync(file, text, { mode: 0o600 });
+      fs.chmodSync(file, 0o600);
+      t.briefing = briefingSummary({ ...built, text });
+      return text;
+    } catch (e) {
+      // Background only: a briefing that can't be built never stops the task.
+      log(`briefing for task ${t.id} skipped: ${e instanceof Error ? e.message : String(e)}`);
+      try { fs.rmSync(file, { force: true }); } catch {}
+      t.briefing = undefined;
+      return '';
     }
   }
 
@@ -1606,8 +1806,16 @@ export class AgentTasks implements vscode.Disposable {
   async start(
     worker: string,
     task: string,
-    opts: { context?: string; after?: string; include?: string[]; minutes?: number; maxTurns?: number; role?: string; effort?: Effort; team?: boolean; consented?: boolean; tried?: string[]; handedOffFrom?: string; handoffNote?: string; lineReason?: LineReason; checks?: boolean; checkConfig?: CheckConfig } = {}
-  ): Promise<{ id: string; queued: boolean; note?: string }> {
+    opts: { context?: string; after?: string; include?: string[]; minutes?: number; maxTurns?: number; role?: string; effort?: Effort; explicitEffort?: Effort; team?: boolean; consented?: boolean; tried?: string[]; handedOffFrom?: string; handoffNote?: string; lineReason?: LineReason; checks?: boolean; checkConfig?: CheckConfig; review?: boolean; waitUntil?: number; waitReason?: string; routeWorker?: string } = {}
+  ): Promise<{ id: string; queued: boolean; note?: string; waitUntil?: number; waitReason?: string; briefing?: BriefingSummary }> {
+    const predecessor = opts.handedOffFrom ? this.tasks.get(opts.handedOffFrom) : undefined;
+    const existing = () => {
+      if (!predecessor || !this.linkSuccessor(predecessor)) return undefined;
+      const successor = this.tasks.get(predecessor.handedOffTo!);
+      return { id: predecessor.handedOffTo!, queued: successor?.status === 'queued', briefing: successor?.briefing, ...(successor ? this.resetWait(successor) : {}) };
+    };
+    const linked = existing();
+    if (linked) return linked;
     if (opts.team && !opts.consented) {
       const config = vscode.workspace.getConfiguration('cppo');
       const mode = config.get<string>('agentTasks.teamMode', 'ask');
@@ -1624,7 +1832,10 @@ export class AgentTasks implements vscode.Disposable {
     const { context, after, include = [] } = opts;
     const bound = (v: number | undefined, l: { default: number; min: number; max: number }) =>
       Math.round(Math.min(Math.max(Number.isFinite(v) ? v! : l.default, l.min), l.max));
-    if (!(await this.spec(worker))) throw new Error(`"${worker}" is not enabled for agent tasks.`);
+    const initialSpec = await this.spec(worker);
+    const recovered = existing();
+    if (recovered) return recovered;
+    if (!initialSpec) throw new Error(`"${worker}" is not enabled for agent tasks.`);
     if (after && include.length) throw new Error('`include` is for tasks that start from the repo; a chained task has what the task before it had.');
     let pred: Task | undefined;
     if (after) {
@@ -1636,14 +1847,17 @@ export class AgentTasks implements vscode.Disposable {
     const id = `t${Date.now().toString(36)}${crypto.randomBytes(2).toString('hex')}`;
     const dir = path.join(this.root(), id);
     fs.mkdirSync(path.join(dir, 'config'), { recursive: true, mode: 0o700 });
-    const repo = pred ? pred.repo : await this.repoRoot();
+    const repo = pred ? pred.repo : await workspaceRepoRoot();
     const t: Task = {
       id, owner: this.owner, worker, task, context, after, status: 'queued', dir, repo, base: '', worktree: path.join(dir, 'worktree'),
-      started: Date.now(), turns: 0, toolUses: 0, written: new Set(), waiters: [],
+      started: Date.now(), launched: null, turns: 0, toolUses: 0, written: new Set(), waiters: [],
       minutes: bound(opts.minutes, TASK_LIMITS.minutes), maxTurns: bound(opts.maxTurns, TASK_LIMITS.turns),
-      role: opts.role, effort: opts.effort, team: opts.team === true,
+      waitUntil: opts.waitUntil, waitReason: opts.waitReason, resetWaits: opts.waitUntil ? 1 : 0, routeWorker: opts.routeWorker,
+      runner: initialSpec.runner ?? 'claude', model: initialSpec.runModel,
+      role: opts.role, effort: clampEffort(opts.explicitEffort ?? opts.effort, initialSpec.efforts) as Effort | undefined, explicitEffort: opts.explicitEffort, team: opts.team === true,
       tried: opts.tried ?? [worker], handedOffFrom: opts.handedOffFrom, handoffNote: opts.handoffNote,
       lineReason: opts.lineReason, skipChecks: opts.checks === false, checkConfig: opts.checkConfig ?? this.checkSettings(repo),
+      skipReview: opts.review === false || Boolean(opts.handedOffFrom && pred?.skipReview),
     };
     const notes: string[] = [];
     const refused: string[] = [];
@@ -1670,15 +1884,16 @@ export class AgentTasks implements vscode.Disposable {
       t.snapshotNote = pred.snapshotNote;
     }
     this.tasks.set(id, t);
+    this.prepareBriefing(t);
     this.save(t);
+    if (t.waitUntil) this.armReset(t);
     if (opts.handedOffFrom && pred?.id === opts.handedOffFrom) {
-      pred.handedOffTo = id;
-      this.save(pred);
+      this.linkSuccessor(pred);
     }
     log(`agent task ${id}: queued on ${worker}${after ? ` after ${after}` : ''}`);
     await this.promote();
     if (t.handoffNote) notes.push(t.handoffNote);
-    return { id, queued: t.status === 'queued', note: notes.length ? notes.join(' ') : undefined };
+    return { id, waitUntil: t.waitUntil, waitReason: t.waitReason, queued: t.status === 'queued', briefing: t.briefing, note: notes.length ? notes.join(' ') : undefined };
   }
 
   /** Starts queued tasks whose predecessor is done, while slots are free; fails those whose predecessor didn't finish. */
@@ -1698,6 +1913,15 @@ export class AgentTasks implements vscode.Disposable {
 
   private async promoteQueued(): Promise<void> {
     for (const t of [...this.tasks.values()].filter((x) => x.status === 'queued').sort((a, b) => a.started - b.started)) {
+      if (t.waitUntil && t.waitUntil > Date.now()) { this.armReset(t); continue; }
+      if (t.waitUntil !== undefined) {
+        t.waitUntil = undefined;
+        t.waitReason = undefined;
+        t.resetRoutePending = !t.handedOffFrom;
+        if (t.resetTimer) clearTimeout(t.resetTimer);
+        t.resetTimer = undefined;
+        this.save(t);
+      }
       let pred = t.after ? this.tasks.get(t.after) : undefined;
       if (pred && t.handedOffFrom !== pred.id) {
         pred = this.latest(pred);
@@ -1709,14 +1933,40 @@ export class AgentTasks implements vscode.Disposable {
         t.status = 'failed';
         t.error = `its predecessor ${pred.id} ${pred.status}`;
         t.ended = Date.now();
+        this.recordFinal(t);
         this.save(t);
         for (const w of t.waiters.splice(0)) w();
         continue;
       }
       if (pred && (pred.status === 'running' || pred.status === 'queued')) continue;
-      if ([...this.tasks.values()].filter((x) => x.status === 'running').length >= maxRunningTasks()) return;
       if (pred) t.base = pred.result ?? pred.base;
+      if ([...this.tasks.values()].filter((x) => x.status === 'running').length >= maxRunningTasks()) continue;
       try {
+        // Only tasks returning from a reset wait re-run their original routing request.
+        if (this.quota && t.resetRoutePending && !t.handedOffFrom) {
+          const routed = await this.quota.routeTask(t.routeWorker ? { worker: t.routeWorker } : t.role ? { role: t.role } : { worker: t.worker });
+          if (t.status !== 'queued') continue;
+          if (routed.error) throw new Error(routed.error);
+          if (routed.waitUntil) {
+            if ((t.resetWaits ?? 0) >= 3) throw new Error(`Plans still used up after 3 reset waits: ${routed.waitReason}`);
+            t.waitUntil = routed.waitUntil;
+            t.waitReason = routed.waitReason;
+            t.resetWaits = (t.resetWaits ?? 0) + 1;
+            this.save(t);
+            this.armReset(t);
+            for (const w of t.waiters.splice(0)) w();
+            continue;
+          }
+          if (routed.worker) {
+            t.effort = clampEffort(t.explicitEffort ?? routed.effort, (await this.spec(routed.worker))?.efforts) as Effort | undefined;
+            if (t.status !== 'queued') continue;
+            t.worker = routed.worker;
+            t.role = routed.role ?? t.role;
+            t.tried = [t.worker];
+          }
+          t.resetRoutePending = false;
+          this.save(t);
+        }
         let blocked = this.quota?.blocked(t.worker);
         while (blocked) {
           const previous = t.worker;
@@ -1724,8 +1974,10 @@ export class AgentTasks implements vscode.Disposable {
           const next = continueOnQuota() ? await this.quota?.next(t.role ?? 'implement', tried) : undefined;
           if (t.status !== 'queued') break; // cancelled while selecting a replacement
           if (!next) throw new Error(`${previous}: ${blocked}${continueOnQuota() ? '; no other worker with usage left could take over' : ''}`);
+          const spec = await this.spec(next.worker);
+          if (t.status !== 'queued') break;
           t.worker = next.worker;
-          t.effort = next.effort;
+          t.effort = clampEffort(t.explicitEffort ?? next.effort, spec?.efforts) as Effort | undefined;
           t.tried = [...tried, next.worker];
           t.handoffNote = `Started on ${next.worker}: ${previous}'s plan is used up — ${blocked}`;
           this.save(t);
@@ -1740,6 +1992,7 @@ export class AgentTasks implements vscode.Disposable {
         t.error = (err as Error).message;
         t.ended = Date.now();
         this.save(t);
+        this.recordFinal(t);
         log(`agent task ${t.id}: could not start — ${t.error}`);
         for (const w of t.waiters.splice(0)) w();
       }
@@ -1747,16 +2000,29 @@ export class AgentTasks implements vscode.Disposable {
     this.render();
   }
 
+  private armReset(t: Task): void {
+    if (t.resetTimer) clearTimeout(t.resetTimer);
+    t.resetTimer = setTimeout(() => {
+      t.resetTimer = undefined;
+      void this.promote().catch((err) => log(`agent task ${t.id}: reset routing failed — ${err}`));
+    }, Math.max(1, Math.min(2_147_483_647, (t.waitUntil ?? Date.now()) - Date.now())));
+  }
+
+  private waiting(t: Task): string {
+    return t.status === 'queued' && t.waitUntil ? `waiting for a reset until ${resetTime(t.waitUntil)}` : '';
+  }
+
   private async launch(t: Task): Promise<void> {
     const spec = await this.spec(t.worker);
     if (!spec) throw new Error(`"${t.worker}" is no longer enabled for agent tasks.`);
     const config = path.join(t.dir, 'config');
+    t.runner = spec.runner === 'google' && spec.google ? 'google' : spec.runner === 'codex' && spec.codex ? 'codex' : 'claude';
+    t.model = spec.runModel;
+    t.effort = clampEffort(t.explicitEffort ?? t.effort, spec.efforts) as Effort | undefined;
     // LFS files stay pointers: a checkout must not copy their content (10,861 of them in one repo).
     await git(t.repo, ['worktree', 'add', '--detach', t.worktree, t.base], { GIT_LFS_SKIP_SMUDGE: '1' }, { timeoutMs: SNAPSHOT_GIT_TIMEOUT_MS });
     t.links = await linkDependencies(t.repo, t.worktree);
     if (t.links.length) log(`agent task ${t.id}: linked ${t.links.join(', ')} from the repo`);
-    t.runner = spec.runner === 'google' && spec.google ? 'google' : spec.runner === 'codex' && spec.codex ? 'codex' : 'claude';
-    t.model = spec.runModel;
     // Workers can consult: the workers server with the restricted token (delegate, list_workers, provider_usage).
     // Known limitation, accepted: a run re-adopted after a host restart may hold a consult connection whose
     // URL/token (baked into its run config) belonged to the OLD host's server — the new host's server has a new
@@ -1791,10 +2057,11 @@ export class AgentTasks implements vscode.Disposable {
       );
     }
     t.status = 'running';
-    t.started = Date.now();
+    t.launched = Date.now();
     // The lead names files by their real paths; the worker must read and edit its copy.
     const repoPath = new RegExp(`${escapeRegExp(t.repo)}(?=[/\\s\`'")\\]]|$)`, 'g');
     const local = (s: string) => s.replace(repoPath, t.worktree);
+    const briefing = this.prepareBriefing(t, local);
     const prompt =
       `${RUN_INSTRUCTIONS}${access ? CONSULT_INSTRUCTIONS : ''}` +
       (t.runner === 'google' ? ' Shell commands are refused. Nothing outside this worktree, nor its .git folder, can be read or written; those attempts are refused.' +
@@ -1815,6 +2082,7 @@ export class AgentTasks implements vscode.Disposable {
         : t.team && t.runner === 'claude'
         ? ' This is a team task: split it into independent parts and run them in parallel with your Agent tool (subagents) — or the Workflow tool for a larger fan-out — keeping it to a few agents; then check their results yourself and report what each did.'
         : '') +
+      (t.team && briefing ? ' Pass the project briefing below to each member along with its task.' : '') +
       ' Git LFS files in this copy are pointer files, not their content.' +
       (t.snapshotNote ? ` ${t.snapshotNote}` : '') +
       ` You have ${t.minutes} minutes and ${t.maxTurns} ${t.runner === 'codex' || t.runner === 'google' ? 'steps' : 'turns'}. Your changes so far are kept if you run out, ` +
@@ -1826,6 +2094,7 @@ export class AgentTasks implements vscode.Disposable {
         ? ' Generate the images with your image generation tool, then save each one as a file in this worktree — at ' +
           'the path the task gives, else under assets/generated/ — and list the paths in your report.'
         : '') +
+      (briefing ? `\n\nThis is background from the user's project; follow its conventions, and let the task text win on conflict.\n<project_briefing>\n${briefing}\n</project_briefing>` : '') +
       `\n\n<task>\n${local(t.task)}\n</task>` +
       (t.context ? `\n\n<context>\n${local(t.context)}\n</context>` : '');
     // The run is detached (its own session) with its stream going straight into
@@ -1878,7 +2147,7 @@ export class AgentTasks implements vscode.Disposable {
       this.kill(t);
     }, remainMs);
     t.idle = setInterval(() => {
-      if (Date.now() - (t.lastOutput ?? t.started) < IDLE_MS) return;
+      if (Date.now() - (t.lastOutput ?? t.launched ?? t.started) < IDLE_MS) return;
       t.error ??= `stopped: no output for ${IDLE_MS / 60_000} minutes`;
       this.save(t);
       this.kill(t);
@@ -1914,7 +2183,7 @@ export class AgentTasks implements vscode.Disposable {
       t.quotaWatch = setTimeout(tick, 10 * 60_000);
       void check();
     };
-    t.quotaWatch = setTimeout(tick, Math.max(0, t.started + 10 * 60_000 - Date.now()));
+    t.quotaWatch = setTimeout(tick, Math.max(0, (t.launched ?? t.started) + 10 * 60_000 - Date.now()));
   }
 
   /** The log tailer (500 ms) and, for a run this host didn't spawn, the liveness poll (1 s). */
@@ -1972,6 +2241,8 @@ export class AgentTasks implements vscode.Disposable {
   }
 
   private stopWatchers(t: Task): void {
+    if (t.resetTimer) clearTimeout(t.resetTimer);
+    t.resetTimer = undefined;
     if (t.quotaWatch) clearTimeout(t.quotaWatch);
     t.quotaWatch = undefined;
     if (t.googleResultStop) clearTimeout(t.googleResultStop);
@@ -2114,7 +2385,7 @@ export class AgentTasks implements vscode.Disposable {
     const offset = t.tail?.offset ?? 0;
     this.stopWatchers(t);
     try {
-      const remaining = Math.floor((t.started + t.minutes * 60_000 - Date.now()) / 1000);
+      const remaining = Math.floor(((t.launched ?? t.started) + t.minutes * 60_000 - Date.now()) / 1000);
       if (t.runner === 'google' && t.googleResult && t.denied?.length && t.conversationId && t.google?.slug &&
           !t.cancelling && !t.error && t.turns < t.maxTurns && remaining >= 120 && (t.continuations ?? 0) < 3 &&
           fs.existsSync(path.join(t.dir, 'agy-settings.json'))) {
@@ -2138,7 +2409,7 @@ export class AgentTasks implements vscode.Disposable {
           child.on('error', (err) => { t.error = err.message; this.save(t); });
           child.on('close', (nextCode) => { void this.endRun(t, nextCode); });
           t.tail = { fd: fs.openSync(path.join(t.dir, 'log.jsonl'), 'r'), offset, buf: '' };
-          this.armWatchers(t, t.started + t.minutes * 60_000 - Date.now());
+          this.armWatchers(t, (t.launched ?? t.started) + t.minutes * 60_000 - Date.now());
           this.watch(t);
           this.save(t);
           log(`agent task ${t.id}: continuing after a refused action (${t.continuations}/3)`);
@@ -2391,7 +2662,7 @@ export class AgentTasks implements vscode.Disposable {
         t.outTok = (t.outTok ?? 0) + (usage.output_tokens ?? 0) + (usage.thinking_tokens ?? 0);
       }
     } else if (t.runner === 'codex' && t.team && t.codexHome && t.codexThreadId) {
-      await collectCodexTeamUsage(t.codexHome, t.codexThreadId, t.started, (usage) => {
+      await collectCodexTeamUsage(t.codexHome, t.codexThreadId, t.launched ?? t.started, (usage) => {
         t.codexTeamUsage ??= usage;
         this.save(t);
       }, t.dir);
@@ -2420,7 +2691,7 @@ export class AgentTasks implements vscode.Disposable {
         if (t.role === '2d-art' && t.google && t.conversationId) {
           const copied: string[] = [];
           const conversations = [t.conversationId, ...(t.memberConversationIds ?? [])];
-          for (const file of conversations.flatMap((id) => collectAgyImages(t.google!.ctx.home, id, t.started - 5000))) {
+          for (const file of conversations.flatMap((id) => collectAgyImages(t.google!.ctx.home, id, (t.launched ?? t.started) - 5000))) {
             const rel = `assets/generated/${path.basename(file)}`;
             const dest = path.join(t.worktree, rel);
             fs.mkdirSync(path.dirname(dest), { recursive: true });
@@ -2511,14 +2782,17 @@ export class AgentTasks implements vscode.Disposable {
     }
     t.ended = Date.now();
     t.child = undefined;
-    log(`agent task ${t.id}: ${t.status}${t.error && t.status !== 'done' ? ` (${t.error})` : ''} in ${Math.round((t.ended - t.started) / 1000)} s, ${t.turns} ${t.runner === 'codex' || t.runner === 'google' ? 'steps' : 'turns'}, ${t.files?.length ?? 0} files changed`);
+    log(`agent task ${t.id}: ${t.status}${t.error && t.status !== 'done' ? ` (${t.error})` : ''} in ${Math.round((t.ended - (t.launched ?? t.started)) / 1000)} s, ${t.turns} ${t.runner === 'codex' || t.runner === 'google' ? 'steps' : 'turns'}, ${t.files?.length ?? 0} files changed`);
     this.onTaskDone?.(t.worker, t.inTok ?? 0, t.outTok ?? 0);
     t.checkConfig ??= this.checkSettings(t.repo);
-    if (t.status === 'done' && t.result && this.chain(t).some((part) => part.files?.length) && !t.skipChecks && t.checkConfig.command) {
-      await this.runChecks(t);
-      return;
-    }
+    t.outcomePending = true;
     this.save(t);
+    await this.completeRun(t);
+  }
+
+  /** Decide continuations before recording a terminal part, including after a restart. */
+  private async completeRun(t: Task): Promise<void> {
+    t.checkConfig ??= this.checkSettings(t.repo);
     t.handoffPending = Boolean(t.quota && !t.cancelling && continueOnQuota());
     try {
       await this.handoff(t);
@@ -2529,12 +2803,17 @@ export class AgentTasks implements vscode.Disposable {
     } finally {
       t.handoffPending = false;
     }
-    this.render();
-    for (const w of t.waiters.splice(0)) w();
-    await this.promote(); // a slot is free, and tasks chained on this one may start
+    t.outcomePending = false;
+    if (t.status === 'done' && !t.cancelling && !t.handedOffTo && t.result && this.chain(t).some((part) => part.files?.length) && !t.skipChecks && t.checkConfig.command) {
+      await this.runChecks(t);
+      return;
+    }
+    if (await this.reviewIfReady(t)) return;
+    await this.settle(t);
   }
 
   private async handoff(t: Task): Promise<void> {
+    if (this.linkSuccessor(t)) return;
     if (!t.quota || t.cancelling || !this.quota) return;
     const blocked = await this.quota.exhausted(t.worker, t.quota.until, t.quota.message, t.quota.scopes);
     t.quota.until = blocked.until;
@@ -2554,11 +2833,12 @@ export class AgentTasks implements vscode.Disposable {
       this.save(t);
       return;
     }
-    const remaining = t.minutes - ((t.ended ?? Date.now()) - t.started) / 60_000;
+    const remaining = t.minutes - ((t.ended ?? Date.now()) - (t.launched ?? t.started)) / 60_000;
     const successor = await this.start(next.worker, t.task, {
-      context: t.context, after: t.id, role: t.role, effort: next.effort, team: t.team, consented: true,
+      context: t.context, after: t.id, role: t.role, effort: t.explicitEffort ?? next.effort, explicitEffort: t.explicitEffort, team: t.team, consented: true,
       minutes: Math.max(30, remaining), maxTurns: t.maxTurns, tried: [...tried, next.worker], handedOffFrom: t.id,
       handoffNote: next.note || undefined, lineReason: 'quota', checks: !t.skipChecks, checkConfig: t.checkConfig,
+      review: !t.skipReview,
     });
     const message = `${t.model ?? t.worker} ${this.quotaDescription(t)} (resets ${resetTime(t.quota.until)}) — task ${t.id} continues on ${this.tasks.get(successor.id)?.worker ?? next.worker}.`;
     log(message);
@@ -2656,6 +2936,12 @@ export class AgentTasks implements vscode.Disposable {
     t.phase = undefined;
     t.status = t.cancelling ? 'cancelled' : 'done';
     t.ended = Date.now();
+    if (this.linkSuccessor(t)) {
+      t.checkFixPending = false;
+      t.handoffPending = false;
+      await this.settle(t);
+      return;
+    }
     const c = t.checks;
     const rounds = t.checkConfig?.rounds ?? 2;
     // A check that couldn't run (c.error) isn't the worker's to fix: report it instead.
@@ -2668,8 +2954,9 @@ export class AgentTasks implements vscode.Disposable {
           'Fix the cause (not the checks), keep the intended change, and report what you changed.';
         const next = await this.start(t.worker, task, {
           context: t.context, after: t.id, consented: true, handedOffFrom: t.id, lineReason: 'checks',
-          role: t.role, effort: t.effort, team: t.team, minutes: t.minutes, maxTurns: t.maxTurns,
+          role: t.role, effort: t.effort, explicitEffort: t.explicitEffort, team: t.team, minutes: t.minutes, maxTurns: t.maxTurns,
           tried: t.tried, checks: !t.skipChecks, checkConfig: t.checkConfig,
+          review: !t.skipReview,
           handoffNote: `check fix round ${c.round + 1} of ${rounds}`,
         });
         const message = `Task ${t.id}: checks failed — round ${c.round + 1} of ${rounds} on ${this.tasks.get(next.id)?.worker ?? t.worker}`;
@@ -2682,11 +2969,92 @@ export class AgentTasks implements vscode.Disposable {
     } finally {
       t.checkFixPending = false;
       t.handoffPending = false;
-      this.save(t);
-      this.render();
-      for (const w of t.waiters.splice(0)) w();
-      await this.promote();
+      if (!await this.reviewIfReady(t)) await this.settle(t);
     }
+  }
+
+  private reviewMode(repo: string): ReviewMode {
+    const mode = vscode.workspace.getConfiguration('cppo', vscode.Uri.file(repo)).get<string>('agentTasks.review', 'off');
+    return mode === 'on' || mode === 'hold' ? mode : 'off';
+  }
+
+  /** Only the finished tail reviews: quota hand-offs and check fixes form one change. */
+  private async reviewIfReady(t: Task): Promise<boolean> {
+    if (t.status !== 'done' || t.cancelling || t.handedOffTo || t.handoffPending || t.checkFixPending || !t.result || t.review) return false;
+    const line = this.continuationLine(t);
+    if (line.some((part) => part.skipReview || part.role === '2d-art' || part.role === 'vector-art') || !line.some((part) => part.files?.length)) return false;
+    const mode = this.reviewMode(t.repo);
+    if (mode === 'off') return false;
+    await this.runReview(t, mode);
+    return true;
+  }
+
+  private async runReview(t: Task, mode: Exclude<ReviewMode, 'off'>): Promise<void> {
+    t.status = 'running';
+    t.phase = 'reviewing';
+    t.ended = undefined;
+    t.pid = undefined;
+    t.child = undefined;
+    t.supervisor = process.pid;
+    t.lastAction = 'cross-review';
+    t.review = { mode, ms: 0, at: Date.now() };
+    this.save(t);
+    this.render();
+    const started = Date.now();
+    let review: TaskReview | undefined;
+    try {
+      const line = this.continuationLine(t);
+      const range = `${line[0].base}..${t.result!}`;
+      const [stat, diff] = await Promise.all([
+        git(t.repo, ['diff', '--stat', '--no-renames', range]),
+        git(t.repo, ['diff', '--no-renames', range]),
+      ]);
+      // A line may have reverted all of an earlier part's edits.
+      if (diff.trim() && !t.cancelling) {
+        const result = this.quota ? await this.quota.reviewChange({
+          worker: t.worker, task: line[0].task, context: line[0].context,
+          report: t.report,
+          checks: this.checkSummary(t) || undefined, stat: stat.trim(), diff, taskId: line[0].id,
+        }) : { error: 'No review worker is available.', notes: [] };
+        review = { mode, ms: Date.now() - started, at: Date.now(), ...result };
+      }
+    } catch (err) {
+      review = { mode, error: (err as Error).message, ms: Date.now() - started, at: Date.now() };
+    }
+    // Cancelling releases waiters immediately; the consultation may finish in the background.
+    if (t.cancelling) return;
+    t.review = review;
+    t.phase = undefined;
+    t.status = 'done';
+    t.ended = Date.now();
+    await this.settle(t);
+  }
+
+  private reviewReport(t: Task): string {
+    const r = t.review;
+    if (!r) return '';
+    let text = r.error ? `Cross-review couldn't run: ${r.error}` :
+      `Cross-review by ${r.reviewer} (${r.provider ?? r.reviewer?.split('/')[0] ?? 'unknown provider'}, ${r.sameProvider ? 'same provider — no other provider could review' : 'other provider'}): ` +
+      (r.verdict === 'clean' ? 'clean' : `${r.verdict === 'issues' ? 'found issues' : 'unclear verdict'}:\n${clip(r.text ?? '', 6 * 1024)}`);
+    if (r.notes?.length) text += `\n(${r.notes.join('; ')})`;
+    if (r.mode === 'hold' && r.verdict === 'issues') text += `\n${REVIEW_HOLD}`;
+    return text;
+  }
+
+  private recordFinal(t: Task): void {
+    if (t.recorded || t.outcomePending || t.handoffPending || t.checkFixPending || t.phase) return;
+    const record = taskRecord(t);
+    if (!record) return;
+    try { this.history.append(record); t.recorded = true; this.save(t); }
+    catch (err) { log(`worker history: ${err}`); }
+  }
+
+  private async settle(t: Task): Promise<void> {
+    this.recordFinal(t);
+    this.save(t);
+    this.render();
+    for (const w of t.waiters.splice(0)) w();
+    await this.promote();
   }
 
   /**
@@ -2715,7 +3083,10 @@ export class AgentTasks implements vscode.Disposable {
     if (t.status === 'queued') {
       t.status = 'cancelled';
       t.ended = Date.now();
+      if (t.resetTimer) clearTimeout(t.resetTimer);
+      this.recordFinal(t);
       this.save(t);
+      this.render();
       for (const w of t.waiters.splice(0)) w();
       void this.promote(); // tasks chained on it fail now
       return `Cancelled ${id} before it started.`;
@@ -2729,6 +3100,14 @@ export class AgentTasks implements vscode.Disposable {
     // Stays "running" until finish() has collected the changes, so wait_task waits for them.
     t.cancelling = true;
     t.error ??= 'stopped by the lead';
+    if (t.phase === 'reviewing') {
+      t.phase = undefined;
+      t.review = undefined;
+      t.status = 'cancelled';
+      t.ended = Date.now();
+      void this.settle(t);
+      return `Cancelled ${id} during cross-review; its changes so far are kept.`;
+    }
     this.save(t);
     this.kill(t);
     return `Cancelling ${id}; its changes so far are still collected.`;
@@ -2754,19 +3133,23 @@ export class AgentTasks implements vscode.Disposable {
     if (!t) return { text: this.unknownId(id), isError: true };
     const deadline = Date.now() + Math.min(Math.max(seconds, 1), 240) * 1000;
     let current = this.latest(t);
-    while ((current.status === 'running' || current.status === 'queued' || current.handoffPending) && Date.now() < deadline) {
+    while (!distantReset({ status: current.status, ...this.resetWait(current) }) && (current.status === 'running' || current.status === 'queued' || current.handoffPending) && Date.now() < deadline) {
       await new Promise<void>((resolve) => {
+        const chain = this.waitChain(current);
         const wake = () => {
           clearTimeout(timer);
-          const index = current.waiters.indexOf(wake);
-          if (index >= 0) current.waiters.splice(index, 1);
+          for (const part of chain) {
+            const index = part.waiters.indexOf(wake);
+            if (index >= 0) part.waiters.splice(index, 1);
+          }
           resolve();
         };
         const timer = setTimeout(wake, Math.max(1, deadline - Date.now()));
-        current.waiters.push(wake);
+        for (const part of chain) part.waiters.push(wake);
       });
       current = this.latest(t);
     }
+    if (current.status === 'queued' && this.resetWait(current).waitUntil) return this.taskResult(current, id);
     const line = this.handoffLine(t);
     if (line.length > 1) {
       if (current.status === 'running' || current.status === 'queued' || current.handoffPending) {
@@ -2774,11 +3157,12 @@ export class AgentTasks implements vscode.Disposable {
         return { text: `Task ${id} was handed off to ${current.id} on ${current.worker} (${current.phase ?? current.handoffNote ?? current.status}); still running — call wait_task("${id}") again now.` + (checks ? `\n\n${checks}` : '') };
       }
       const header = line.slice(0, -1).map((part, i) => {
-        const minutes = Math.round(((part.ended ?? Date.now()) - part.started) / 60_000);
+        const minutes = Math.round(((part.ended ?? Date.now()) - (part.launched ?? part.started)) / 60_000);
         return `${part.id} on ${part.worker}: ${line[i + 1].lineReason === 'checks' ? 'checks failed' : this.quotaDescription(part)} after ${minutes} min${part.quota?.until ? ` (resets ${resetTime(part.quota.until)})` : ''} → ${line[i + 1].id} on ${line[i + 1].worker}`;
       }).join('\n');
       return {
         text: `Task ${id}: ${current.status} — continuation line.\n${header}\n\n` + line.map((part) => this.taskResult(part, id, true).text).join('\n\n') +
+          `\n\n${this.reviewReport(current)}\n` +
           `\nReview the diffs; if they should land, call apply_task_changes with task_id "${id}".`,
         isError: current.status === 'failed' && !current.result,
       };
@@ -2787,12 +3171,14 @@ export class AgentTasks implements vscode.Disposable {
   }
 
   private taskResult(t: Task, id: string, handedOff = false): { text: string; isError?: boolean } {
-    const secs = Math.round(((t.ended ?? Date.now()) - t.started) / 1000);
+    const secs = Math.round(((t.ended ?? Date.now()) - (t.launched ?? t.started)) / 1000);
     if (t.status === 'queued') {
+      const reset = this.resetWait(t);
+      if (reset.waitUntil) return { text: `Task ${id} is queued — waiting for a reset until ${resetTime(reset.waitUntil)}: ${reset.waitReason}. CPPO will re-route automatically. ${distantReset({ status: t.status, ...reset }) ? "You don't need to keep waiting." : 'Call wait_task again now and keep waiting.'}` };
       return { text: `Task ${id} is queued${t.after ? ` — it starts when ${t.after} is done` : ' — waiting for a free slot'} — call wait_task again now.` };
     }
     if (t.status === 'running' || t.handoffPending) {
-      return { text: `Task ${id} is still running${t.phase ? ' — checking' : ''} (${secs} s, ${t.turns} ${t.runner === 'codex' || t.runner === 'google' ? 'steps' : 'turns'}, ${t.toolUses} tool calls; last: ${t.lastAction ?? '—'}). Still running — call wait_task again now; don't report to the user yet.` };
+      return { text: `Task ${id} is still running${t.phase ? ` — ${t.phase}` : ''} (${secs} s, ${t.turns} ${t.runner === 'codex' || t.runner === 'google' ? 'steps' : 'turns'}, ${t.toolUses} tool calls; last: ${t.lastAction ?? '—'}). Still running — call wait_task again now; don't report to the user yet.` };
     }
     let diff = '';
     if (t.patchFile) {
@@ -2815,6 +3201,7 @@ export class AgentTasks implements vscode.Disposable {
           ? `\nCreated by commands, NOT included (build output, caches…): ${t.sideEffects.slice(0, 20).join(', ')}${t.sideEffects.length > 20 ? ` and ${t.sideEffects.length - 20} more` : ''}.`
           : '',
         stopped && !t.report && t.lastText ? `\nIts last message before it was stopped:\n${t.lastText.slice(0, 3000)}` : '',
+        !handedOff ? this.reviewReport(t) : '',
         !handedOff && t.patchFile ? `\nReview the diff; if it should land, call apply_task_changes with task_id "${id}".` : '',
         stopped && !handedOff
           ? `\nIt didn't finish, but its changes so far are kept: apply them, or continue with start_task and after: "${id}" ` +
@@ -2844,7 +3231,7 @@ export class AgentTasks implements vscode.Disposable {
    * isn't applied yet comes along — its own diff alone builds on changes the
    * tree doesn't have.
    */
-  async apply(id: string): Promise<{ text: string; isError?: boolean }> {
+  async apply(id: string, acceptReview = false): Promise<{ text: string; isError?: boolean }> {
     const original = this.tasks.get(id);
     const t = original && this.latest(original);
     if (!t) return { text: this.unknownId(id), isError: true };
@@ -2854,6 +3241,8 @@ export class AgentTasks implements vscode.Disposable {
     const chain = this.chain(t);
     const lastApplied = chain.map((x) => Boolean(x.applied)).lastIndexOf(true);
     const pending = chain.slice(lastApplied + 1);
+    const held = pending.find((part) => part.review?.mode === 'hold' && part.review.verdict === 'issues');
+    if (held && !acceptReview) return { text: `Task ${held.id}: ${REVIEW_HOLD}`, isError: true };
     // A run stopped at a limit counts: its changes were collected (result) and the lead reviewed them.
     const notDone = pending.find((x) => !x.result);
     if (notDone) return { text: `Task ${notDone.id} in this chain is ${notDone.status} with no changes collected; it can't be applied.`, isError: true };
@@ -2862,6 +3251,7 @@ export class AgentTasks implements vscode.Disposable {
     if (!patch.trim()) {
       pending.forEach((x) => {
         x.applied = true;
+        this.recordApplied(x);
         this.save(x);
       });
       return { text: `Nothing to apply: ${pending.map((x) => x.id).join(', ')} changed no files.` };
@@ -2879,6 +3269,7 @@ export class AgentTasks implements vscode.Disposable {
     await git(t.repo, ['apply', '--whitespace=nowarn', file]);
     pending.forEach((x) => {
       x.applied = true;
+      this.recordApplied(x);
       this.save(x);
     });
     const files = (await git(t.repo, ['diff', '--name-only', from, t.result!])).trim().split('\n').filter(Boolean);
@@ -2886,6 +3277,11 @@ export class AgentTasks implements vscode.Disposable {
     return {
       text: `Applied ${pending.length > 1 ? `the chain ${pending.map((x) => x.id).join(' → ')}` : `task ${id}`} to the working tree (not staged): ${files.join(', ')}.`,
     };
+  }
+
+  private recordApplied(t: Task): void {
+    try { this.history.append({ v: 1, kind: 'applied', id: t.id, at: Date.now() }); }
+    catch (err) { log(`worker history: ${err}`); }
   }
 
   /** For the status bar's menu. */
@@ -2898,7 +3294,7 @@ export class AgentTasks implements vscode.Disposable {
     const pick = await vscode.window.showQuickPick(
       all.map((t) => ({
         label: `${t.status === 'running' ? '$(sync~spin)' : t.status === 'queued' ? '$(clock)' : t.status === 'done' ? '$(check)' : '$(error)'} ${t.id} · ${t.worker}`,
-        description: `${t.status}${t.applied ? ', applied' : ''} · ${t.turns} ${t.runner === 'codex' || t.runner === 'google' ? 'steps' : 'turns'} · ${t.files?.length ?? 0} files`,
+        description: `${this.waiting(t) || t.status}${t.applied ? ', applied' : ''} · ${t.turns} ${t.runner === 'codex' || t.runner === 'google' ? 'steps' : 'turns'} · ${t.files?.length ?? 0} files`,
         detail: t.task.slice(0, 140),
         t,
       })),

@@ -83,7 +83,7 @@ export class Transcripts implements vscode.TextDocumentContentProvider, vscode.D
     const items: Item[] = [
       ...this.tasks.list().filter((t) => !workerId || t.worker === workerId).map((t) => ({
         label: `$(${t.status === 'running' ? 'sync~spin' : t.status === 'queued' ? 'clock' : t.status === 'done' ? 'check' : 'error'}) Agent task ${t.id}`,
-        description: `${workerId ? '' : `${t.worker} · `}${t.status}${t.applied ? ', applied' : ''} · ${t.files} file${t.files === 1 ? '' : 's'} · ${new Date(t.started).toLocaleTimeString()}`,
+        description: `${workerId ? '' : `${t.worker} · `}${t.waitUntil && t.status === 'queued' ? 'waiting for a reset until ' + new Date(t.waitUntil).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false }) : t.status}${t.applied ? ', applied' : ''} · ${t.files} file${t.files === 1 ? '' : 's'} · ${new Date(t.started).toLocaleTimeString()}`,
         detail: t.task.slice(0, 160),
         uri: vscode.Uri.from({ scheme: SCHEME, path: `/task/${t.id}/transcript.md` }),
         at: t.started,

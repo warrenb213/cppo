@@ -1,0 +1,207 @@
+import * as fs from 'fs';
+import * as path from 'path';
+
+export interface TaskRecord {
+  v: 1; kind: 'task'; id: string; at: number; worker: string; provider: string; model: string;
+  role?: string; effort?: string; runner: string; team: boolean;
+  status: 'done' | 'failed' | 'cancelled'; ms: number; inTok?: number; outTok?: number;
+  files: number; lineReason?: string; handedOff: boolean; quota: boolean;
+  checks?: { passed: boolean; round: number; error?: string };
+  review?: { verdict?: string; error?: string; reviewer?: string };
+}
+export interface AppliedRecord { v: 1; kind: 'applied'; id: string; at: number }
+export interface ConsultRecord {
+  v: 1; kind: 'consult'; at: number; worker: string; provider: string; model: string;
+  role?: string; effort?: string; caller: string; ok: boolean; ms?: number; inTok?: number; outTok?: number; review?: true;
+}
+export type HistoryRecord = TaskRecord | AppliedRecord | ConsultRecord;
+
+/** Only outcome metadata; task prompts, code, reports and credentials never enter the ledger. */
+export function taskRecord(t: {
+  id: string; worker: string; provider?: string; model?: string; role?: string; effort?: string; runner?: string;
+  team?: boolean; status: string; started: number; launched?: number | null; ended?: number; inTok?: number; outTok?: number;
+  files?: string[]; lineReason?: string; handedOffTo?: string; quota?: unknown;
+  checks?: TaskRecord['checks']; review?: TaskRecord['review'];
+}): TaskRecord | undefined {
+  if (!['done', 'failed', 'cancelled'].includes(t.status)) return undefined;
+  return {
+    v: 1, kind: 'task', id: t.id, at: t.ended ?? t.started, worker: t.worker,
+    provider: t.provider ?? t.worker.split('/')[0], model: t.model ?? t.worker.slice(t.worker.indexOf('/') + 1),
+    role: t.role, effort: t.effort, runner: t.runner ?? 'claude', team: Boolean(t.team),
+    // null marks a modern task that never launched; missing launch time is legacy history.
+    status: t.status as TaskRecord['status'], ms: t.launched === null ? 0 : Math.max(0, (t.ended ?? t.launched ?? t.started) - (t.launched ?? t.started)),
+    inTok: t.inTok, outTok: t.outTok, files: t.files?.length ?? 0, lineReason: t.lineReason,
+    handedOff: Boolean(t.handedOffTo), quota: Boolean(t.quota),
+    checks: t.checks && { passed: t.checks.passed, round: t.checks.round, error: t.checks.error },
+    review: t.review && { verdict: t.review.verdict, error: t.review.error, reviewer: t.review.reviewer },
+  };
+}
+
+const DAY = 86_400_000;
+const MAX_BYTES = 8 * 1024 * 1024;
+function parse(text: string): HistoryRecord[] {
+  return text.split('\n').flatMap((line) => {
+    try {
+      const r = JSON.parse(line);
+      return r?.v === 1 && ['task', 'applied', 'consult'].includes(r.kind) && Number.isFinite(r.at) ? [r as HistoryRecord] : [];
+    } catch { return []; }
+  });
+}
+
+export class WorkerHistory {
+  readonly file: string;
+  constructor(root: string) { this.file = path.join(root, 'worker-history.jsonl'); }
+  read(): HistoryRecord[] {
+    try { return parse(fs.readFileSync(this.file, 'utf8')); } catch { return []; }
+  }
+
+  /** Writers share the rotation lock so no append can land in an inode just replaced by rename. */
+  private locked<T>(run: () => T): T {
+    fs.mkdirSync(path.dirname(this.file), { recursive: true, mode: 0o700 });
+    const lock = this.file + '.lock';
+    const deadline = Date.now() + 3000;
+    for (;;) {
+      try { fs.mkdirSync(lock, { mode: 0o700 }); break; } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+        try {
+          const pid = Number(fs.readFileSync(path.join(lock, 'pid'), 'utf8'));
+          if (!Number.isInteger(pid) || pid <= 0) throw new Error('Missing lock owner');
+          try { process.kill(pid, 0); } catch (e) {
+            if ((e as NodeJS.ErrnoException).code === 'ESRCH') { fs.rmSync(lock, { recursive: true, force: true }); continue; }
+          }
+        } catch {
+          try {
+            if (Date.now() - fs.statSync(lock).mtimeMs > 30_000) { fs.rmSync(lock, { recursive: true, force: true }); continue; }
+          } catch { continue; }
+        }
+        if (Date.now() >= deadline) throw new Error('Worker history is busy');
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+      }
+    }
+    try { fs.writeFileSync(path.join(lock, 'pid'), String(process.pid), { mode: 0o600 }); return run(); }
+    finally { fs.rmSync(lock, { recursive: true, force: true }); }
+  }
+
+  /** Called on activation before old task dirs are pruned. Other windows initialise only once. */
+  backfill(tasksRoot: string): void {
+    this.locked(() => {
+      if (fs.existsSync(this.file)) return;
+      const records: HistoryRecord[] = [];
+      let names: string[] = [];
+      try { names = fs.readdirSync(tasksRoot); } catch { /* first activation */ }
+      for (const name of names) {
+        try {
+          const t = JSON.parse(fs.readFileSync(path.join(tasksRoot, name, 'task.json'), 'utf8'));
+          if (!t || typeof t.id !== 'string' || typeof t.worker !== 'string' || typeof t.started !== 'number' || t.phase || t.checkFixPending || t.outcomePending) continue;
+          const r = taskRecord(t);
+          if (r) {
+            records.push(r);
+            if (t.applied) records.push({ v: 1, kind: 'applied', id: t.id, at: t.ended ?? t.started });
+          }
+        } catch { /* unrelated or incomplete task */ }
+      }
+      records.sort((a, b) => a.at - b.at);
+      this.replace(records.map((r) => JSON.stringify(r) + '\n').join(''));
+      this.rotateUnlocked();
+    });
+  }
+
+  /** Task/applied ids also deduplicate the crash gap between append and saving task.json. */
+  append(record: HistoryRecord): void {
+    this.locked(() => {
+      if (record.kind !== 'consult' && this.read().some((r) => r.kind === record.kind && 'id' in r && r.id === record.id)) return;
+      fs.appendFileSync(this.file, JSON.stringify(record) + '\n', { mode: 0o600 });
+      this.rotateUnlocked();
+    });
+  }
+
+  rotate(now = Date.now()): void { this.locked(() => this.rotateUnlocked(now)); }
+  private rotateUnlocked(now = Date.now()): void {
+    if (!fs.existsSync(this.file) || fs.statSync(this.file).size <= MAX_BYTES) return;
+    // Re-read under the same lock used by appends immediately before the atomic replacement.
+    this.replace(this.read().filter((r) => r.at >= now - 120 * DAY).map((r) => JSON.stringify(r) + '\n').join(''));
+  }
+  private replace(text: string): void {
+    const tmp = `${this.file}.${process.pid}.tmp`;
+    try { fs.writeFileSync(tmp, text, { mode: 0o600 }); fs.renameSync(tmp, this.file); }
+    finally { fs.rmSync(tmp, { force: true }); }
+  }
+}
+
+export interface Rate { n: number; total: number; value?: number }
+export interface Scorecard {
+  worker: string; role?: string; tasks: number; done: Rate; applied: Rate; checksFirst: Rate; checksEventual: Rate; reviewClean: Rate;
+  medianMinutes?: number; medianTokens?: number; quotaHits: number; handoffs: number; lastUsed: number;
+  consults: { count: number; errors: Rate; medianSeconds?: number };
+}
+const rate = (n: number, total: number): Rate => ({ n, total, value: total ? n / total : undefined });
+function median(values: number[]): number | undefined {
+  values.sort((a, b) => a - b);
+  const i = Math.floor(values.length / 2);
+  return values.length ? values.length % 2 ? values[i] : (values[i - 1] + values[i]) / 2 : undefined;
+}
+
+/** One overall card and one per recorded role. Cancelled parts don't enter done-rate denominators.
+ * Eventual checks use terminal attempts: a failed check handed back for a fix isn't a final failure. */
+export function scorecards(records: HistoryRecord[], { days = 30, now = Date.now() }: { days?: number; now?: number } = {}): Scorecard[] {
+  const recent = records.filter((r) => r.at >= now - days * DAY && r.at <= now);
+  const applied = new Set(records.filter((r) => r.kind === 'applied' && r.at <= now).map((r) => (r as AppliedRecord).id));
+  const groups = new Map<string, { worker: string; role?: string; tasks: TaskRecord[]; consults: ConsultRecord[] }>();
+  const seen = new Set<string>();
+  for (const r of recent) {
+    if (r.kind === 'applied') continue;
+    if (r.kind === 'task') { if (seen.has(r.id)) continue; seen.add(r.id); }
+    for (const role of r.role ? [undefined, r.role] : [undefined]) {
+      const key = JSON.stringify([r.worker, role]);
+      let g = groups.get(key);
+      if (!g) { g = { worker: r.worker, role, tasks: [], consults: [] }; groups.set(key, g); }
+      if (r.kind === 'task') g.tasks.push(r); else g.consults.push(r);
+    }
+  }
+  return [...groups.values()].map(({ worker, role, tasks: ts, consults: cs }) => {
+    const done = ts.filter((t) => t.status === 'done');
+    const files = done.filter((t) => t.files > 0);
+    const checked = ts.filter((t) => t.checks && !t.checks.error);
+    const first = checked.filter((t) => t.checks!.round === 0);
+    const eventual = checked.filter((t) => !t.handedOff);
+    const reviewed = ts.filter((t) => !t.review?.error && ['clean', 'issues'].includes(t.review?.verdict ?? ''));
+    return {
+      worker, role, tasks: ts.length, done: rate(done.length, ts.filter((t) => t.status !== 'cancelled').length),
+      applied: rate(files.filter((t) => applied.has(t.id)).length, files.length),
+      checksFirst: rate(first.filter((t) => t.checks!.passed).length, first.length),
+      checksEventual: rate(eventual.filter((t) => t.checks!.passed).length, eventual.length),
+      reviewClean: rate(reviewed.filter((t) => t.review!.verdict === 'clean').length, reviewed.length),
+      medianMinutes: median(ts.filter((t) => t.ms > 0).map((t) => t.ms / 60_000)),
+      medianTokens: median(ts.filter((t) => t.inTok !== undefined || t.outTok !== undefined).map((t) => (t.inTok ?? 0) + (t.outTok ?? 0))),
+      quotaHits: ts.filter((t) => t.quota).length, handoffs: ts.filter((t) => t.handedOff).length,
+      lastUsed: Math.max(...ts.map((t) => t.at), ...cs.map((c) => c.at)),
+      consults: { count: cs.length, errors: rate(cs.filter((c) => !c.ok).length, cs.length), medianSeconds: median(cs.filter((c) => c.ms !== undefined).map((c) => c.ms! / 1000)) },
+    };
+  });
+}
+
+export function formatRate(r: Rate): string {
+  return !r.total ? '—' : r.total < 5 ? `(${r.n}/${r.total})` : `${Math.round(r.value! * 100)}%`;
+}
+export function formatScorecard(s?: Scorecard): string {
+  if (!s) return 'No history in 30 days';
+  const parts: string[] = [];
+  if (s.tasks) parts.push(s.tasks < 5 ? `(${s.tasks} tasks)` : `${s.tasks} tasks`);
+  for (const [label, r] of [['done', s.done], ['applied', s.applied], ['checks first try', s.checksFirst], ['checks eventual', s.checksEventual], ['review clean', s.reviewClean]] as const) {
+    if (r.total && s.tasks >= 5) parts.push(`${label} ${formatRate(r)}`);
+  }
+  if (s.medianMinutes !== undefined) parts.push(`${Math.round(s.medianMinutes)} min`);
+  if (s.consults.count) parts.push(`${s.consults.count} consults`, `errors ${formatRate(s.consults.errors)}`,
+    ...(s.consults.medianSeconds === undefined ? [] : [`${Math.round(s.consults.medianSeconds)} s`]));
+  return parts.join(' · ');
+}
+export function roleScorecard(cards: Scorecard[], worker: string, role?: string): { card?: Scorecard; allRoles: boolean; weak: boolean } {
+  const own = role ? cards.find((s) => s.worker === worker && s.role === role) : undefined;
+  const card = own && own.tasks >= 5 ? own : cards.find((s) => s.worker === worker && !s.role);
+  return { card, allRoles: Boolean(role && card !== own), weak: Boolean(own && own.tasks >= 5 &&
+    ((own.done.value ?? 1) < .5 || (own.checksFirst.value ?? 1) < .3 || (own.reviewClean.value ?? 1) < .3)) };
+}
+export function roleStatsLine(cards: Scorecard[], worker: string, role?: string): string {
+  const s = roleScorecard(cards, worker, role);
+  return `${s.weak ? '⚠ weak record · ' : ''}${s.allRoles ? 'all roles: ' : ''}${formatScorecard(s.card)}`;
+}

@@ -14,3 +14,4 @@ images/icon.svg
 *.vsix
 docs/
 scripts/
+.cppo/

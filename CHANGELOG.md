@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.29.0 — 2026-12-10
+
+### Added
+
+- **A shared project briefing for workers.** Keep conventions, architecture, build notes and don'ts in `.cppo/briefing.md` (*CPPO: Edit Project Briefing* creates a template). Each agent task gets the working-tree notes, the root instruction files its runner doesn't read natively, configured checks and recent work for the same repo across this host's windows. Done/applied work goes first in selection; cancelled tasks and the current continuation line are left out. File parts are capped at 12 KB, recent work at 6 KB and the whole briefing at 24 KB, with clipping notices; quota hand-offs and check fixes rebuild it. `cppo.briefing.enabled` and `cppo.briefing.recentTasks` (0–10, default 5) control it.
+- **Briefings the lead can inspect.** `start_task` reports the size and parts; the exact text is saved owner-only as `briefing.md` in the task directory and previewed in a collapsed *Briefing* transcript section. The lead-only `get_briefing` tool previews it for Claude Code, Codex or Google AI. The account hover links to the briefing editor.
+- **Short briefings for consultations and cross-reviews.** Up to 4 KB of `.cppo/briefing.md` is prepended to context, yielding to the lead's material at the context limit. On by default; `cppo.briefing.consultations` opts out. Like other context, it goes to the chosen provider — keep secrets out of the notes.
+
+## 1.28.0 — 2026-12-10
+
+### Added
+
+- **Worker scorecards.** A private, append-only history ledger survives task cleanup and imports existing finished tasks on upgrade. Orchestration, `list_roles`, `list_workers` and direct task starts show 30-day task, applied-change, check, review and consultation outcomes, with counts for small samples. Role entries with a weak record are flagged; statistics never change your chain order.
+- **Spread load (opt-in).** The Orchestration panel's Thresholds checkbox prefers the least-full plan below thresholds, keeping chain order for ties and over-threshold entries last. Saved with the role policy per account and host.
+- **Wait for a plan reset.** `cppo.agentTasks.whenPlansUsedUp` defaults to `wait`: when every candidate is blocked by exhausted quota or `handoffAtPct` and a reset is known, persist it in the queue and re-route at the earliest reset, up to three waits. `fail` opts out. Reset waits survive restarts, appear in lists/hover/transcripts, and return immediately from `wait_task` when the reset is more than 10 minutes away; those waits don't block the lead from stopping. Resets within 10 minutes follow ordinary queued-task waiting and Stop-hook behavior.
+
+## 1.27.0 — 2026-12-09
+
+### Added
+
+- **Cross-provider review before the lead sees a result.** Set `cppo.agentTasks.review` to `on` in workspace/folder settings: after a task's quota hand-offs and check fixes finish, a worker from the `review` role reviews the combined change. Other providers go first; a different model on the same provider is a last resort, labelled in the result. Findings come with `wait_task` and a *Cross-review* transcript section. Tasks stay running in a *reviewing* phase, interrupted reviews rerun after a host restart, and cancelling keeps the changes and ignores the review's answer. Off by default; `review: false` skips it for a task and its continuations, and art roles skip it.
+- **Hold results with review findings.** Choose `hold` to refuse `apply_task_changes` when the reviewer finds issues until the lead weighs the findings and passes `accept_review: true`. A review that can't run, fails or returns an unclear verdict is reported and doesn't hold the result.
+
 ## 1.26.0 — 2026-12-09
 
 ### Added

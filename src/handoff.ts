@@ -9,6 +9,8 @@ export interface TaskView {
   lastAction?: string;
   files: number;
   applied: boolean;
+  waitUntil?: number;
+  waitReason?: string;
 }
 
 const TASK_ID = 't[a-z0-9]{9,}';
@@ -67,10 +69,16 @@ export function readTranscriptTail(file: string, maxBytes = 16 * 1024 * 1024): s
   }
 }
 
+/** Reset waits within ten minutes follow the ordinary queued-task wait/Stop behavior. */
+export function distantReset(t: Pick<TaskView, 'status' | 'waitUntil'>, now = Date.now()): boolean {
+  return t.status === 'queued' && typeof t.waitUntil === 'number' && t.waitUntil > now + 10 * 60_000;
+}
+
 export function decideStop(o: { transcript: string; task: (id: string) => TaskView | undefined; blocksInARow: number; maxBlocks?: number }): { block: boolean; reason?: string } {
   if (o.blocksInARow >= (o.maxBlocks ?? 60)) return { block: false };
   const session = sessionTasks(o.transcript);
-  const tasks = session.started.map(o.task).filter((t): t is TaskView => Boolean(t));
+  const tasks = session.started.map(o.task).filter((t): t is TaskView => Boolean(t))
+    .filter((t) => !distantReset(t));
   const running = tasks.filter((t) => t.status === 'running' || t.status === 'queued');
   if (running.length) {
     const describe = (t: TaskView) => `Agent task ${t.id} on ${t.worker} is ${t.status === 'queued' ? 'queued' : 'still running'} (${t.minutes} min, ${t.turns} turns; last: ${t.lastAction ?? '—'}).`;

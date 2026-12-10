@@ -4,6 +4,7 @@ import type { DelegateServer, Worker } from './delegate';
 import type { ModelOffer, ProviderManager } from './providers';
 import { candidates, CATALOG, clampEffort, defaultPolicy, EFFORTS, effectivePolicy, RolePolicy, roleDef, ROLES_FORMAT, successor, workerEfforts } from './roles';
 import { log } from './log';
+import { roleStatsLine, formatRate } from './workerStats';
 
 /**
  * The orchestration panel: what's configured (accounts, providers, workers,
@@ -56,6 +57,7 @@ export class OrchestrationPanel {
     this.disposables.push(
       panel.webview.onDidReceiveMessage((m: FromPage) => void this.onMessage(m)),
       deps.providers.onDidChange.event(() => void this.post()),
+      deps.workers.onDidConsult.event((c) => { if (c.ms !== undefined) void this.post(); }),
       panel.onDidDispose(() => this.dispose())
     );
   }
@@ -137,6 +139,16 @@ export class OrchestrationPanel {
         ...(live.roles.find((x) => x.id === def.id)?.fallback && { fallback: true }),
       };
     }
+    const cards = this.deps.workers.scorecards();
+    const stats: Record<string, Record<string, string>> = {};
+    const workerIds = [...new Set([...all.map((w) => w.id), ...cards.map((c) => c.worker), ...policy.roles.flatMap((r) => r.chain.map((e) => e.worker))])];
+    for (const def of CATALOG) stats[def.id] = Object.fromEntries(workerIds.map((id) => [id, roleStatsLine(cards, id, def.id)]));
+    const scorecardRows = workerIds.map((worker) => {
+      const c = cards.find((s) => s.worker === worker && !s.role);
+      const r = (key: 'done' | 'applied' | 'checksFirst' | 'reviewClean') => c ? formatRate(c[key]) : '—';
+      return [worker, c?.tasks ?? 0, r('done'), r('applied'), r('checksFirst'), r('reviewClean'),
+        c?.medianMinutes === undefined ? '—' : String(Math.round(c.medianMinutes)), c?.consults.count ?? 0];
+    });
     const offerIds = new Set(offers.map((o) => o.id));
     const successors: Record<string, string> = {};
     for (const role of policy.roles) for (const entry of role.chain) {
@@ -160,7 +172,7 @@ export class OrchestrationPanel {
       template: defaultPolicy(all),
       custom: Boolean(saved),
       draft: Boolean(draft),
-      served,
+      served, stats, scorecardRows,
     });
   }
 
@@ -188,6 +200,7 @@ function sanitize(p: RolePolicy): RolePolicy {
     v: ROLES_FORMAT,
     skip5hPct: pct(p?.skip5hPct, 95),
     skipWeeklyPct: pct(p?.skipWeeklyPct, 90),
+    spreadLoad: p?.spreadLoad === true,
     roles: (Array.isArray(p?.roles) ? p.roles : [])
       .filter((r) => r && ids.has(r.id))
       .map((r) => ({
@@ -243,6 +256,9 @@ function html(nonce: string, csp: string): string {
 <h2>Thresholds</h2>
 <div id="thresholds"></div>
 <div id="roles"></div>
+<h2>Scorecards</h2>
+<div class="muted">Last 30 days · task parts and consultations on this host. Samples below 5 show counts instead of percentages. Stats never change your chains.</div>
+<div id="scorecards"></div>
 <script nonce="${nonce}">
 const vscode = acquireVsCodeApi();
 let S = null, P = null, dirty = false, timer = null;
@@ -276,7 +292,7 @@ function renderInventory() {
 function renderThresholds() {
   const t = document.getElementById('thresholds');
   const num = (key, label) => $('label', { class: 'row' }, label, $('input', { type: 'number', min: 1, max: 100, value: P[key], style: 'width:60px', onchange: (e) => { P[key] = Math.min(100, Math.max(1, Number(e.target.value) || 100)); changed(); } }), '%');
-  t.replaceChildren($('div', { class: 'row' }, 'Pass over an entry whose plan has used more than', num('skip5hPct', 'of a 5-hour window:'), num('skipWeeklyPct', 'or of a weekly window:')), $('div', { class: 'muted' }, 'Passed-over entries go to the back of the chain; when every entry is past its threshold, the least-used still serves. 100 = never pass over.'));
+  t.replaceChildren($('div', { class: 'row' }, 'Pass over an entry whose plan has used more than', num('skip5hPct', 'of a 5-hour window:'), num('skipWeeklyPct', 'or of a weekly window:')), $('div', { class: 'muted' }, 'Passed-over entries go to the back of the chain; when every entry is past its threshold, the least-used still serves. 100 = never pass over. Agent tasks wait for a known reset only when every candidate is blocked by exhausted quota or handoffAtPct.'), $('label', { class: 'row' }, $('input', { type: 'checkbox', checked: P.spreadLoad, onchange: (e) => { P.spreadLoad = e.target.checked; changed(); } }), 'Spread load — prefer the least-full plan below the thresholds (chain order breaks ties)'));
 }
 function renderRoles() {
   const root = document.getElementById('roles'); const out = [];
@@ -302,7 +318,8 @@ function renderRoles() {
       return $('tr', {},
         $('td', { class: 'muted' }, String(i + 1) + '.'),
         $('td', {}, $('select', { onchange: (ev) => { e.worker = ev.target.value; changed(def.id); } }, ...eligible.map((x) => $('option', { value: x.id, selected: x.id === e.worker }, label(x))), eligible.some((x) => x.id === e.worker) ? null : $('option', { value: e.worker, selected: true }, o ? label(o) + ' — cannot serve this role' : e.worker + ' (gone — remove it)')),
-          next ? $('button', { class: 'secondary', onclick: () => { e.worker = replacement; changed(def.id); } }, 'Replace with ' + next.model) : null),
+          next ? $('button', { class: 'secondary', onclick: () => { e.worker = replacement; changed(def.id); } }, 'Replace with ' + next.model) : null,
+          $('div', { class: 'muted', style: 'font-size:0.9em' }, (S.stats[def.id] || {})[e.worker] || 'No history in 30 days')),
         $('td', {}, $('select', { onchange: (ev) => { e.effort = ev.target.value || undefined; changed(def.id); } },
           $('option', { value: '', selected: !e.effort }, 'role level (' + def.effort + ')'),
           $('option', { value: 'worker', selected: e.effort === 'worker' }, "worker's level (" + ((o && o.effort) || 'none set') + ')'),
@@ -313,7 +330,7 @@ function renderRoles() {
     });
     const unused = eligible.filter((o) => !role.chain.some((e) => e.worker === o.id));
     const served = S.served[def.id] || { order: [], levels: [], skipped: [] };
-    const serving = served.order.map((id, i) => { const o = S.offers.find((x) => x.id === id); return (o ? o.model : id.slice(id.indexOf('/') + 1)) + ' (' + served.levels[i] + ')'; });
+    const serving = served.order.map((id, i) => { const o = S.offers.find((x) => x.id === id); return (o ? o.model : id.slice(id.indexOf('/') + 1)) + ' (' + served.levels[i] + ')' + (((S.stats[def.id] || {})[id] || '').includes('⚠ weak record') ? ' ⚠ weak record' : ''); });
     out.push($('div', { class: 'card role' + (role.off ? ' off' : '') },
       $('div', { class: 'row' }, $('b', {}, def.label), $('code', { class: 'muted' }, def.id), $('span', { class: 'badge' }, def.kind === 'answer' ? 'delegate' : def.kind === 'image' ? 'start_task · images' : 'start_task'),
         $('span', { class: 'badge' }, custom.has(def.id) ? 'Custom' : 'Template'),
@@ -326,12 +343,18 @@ function renderRoles() {
   }
   root.replaceChildren(...out);
 }
+function renderScorecards() {
+  const head = ['Worker', 'Tasks', 'Done', 'Applied', 'Checks first try', 'Review clean', 'Median minutes', 'Consultations'];
+  document.getElementById('scorecards').replaceChildren($('table', {},
+    $('thead', {}, $('tr', {}, ...head.map((h) => $('th', { style: 'text-align:left;padding:4px' }, h)))),
+    $('tbody', {}, ...S.scorecardRows.map((row) => $('tr', {}, ...row.map((cell) => $('td', {}, cell)))))));
+}
 window.addEventListener('message', (ev) => {
   const m = ev.data;
   if (m.type === 'notSaved') { dirty = true; renderActions(); return; }
   if (m.type !== 'state') return;
   S = m; if (!m.draft) { P = clone(m.policy); custom = new Set(m.customRoles); dirty = false; }
-  renderActions(); renderInventory(); renderThresholds(); renderRoles();
+  renderActions(); renderInventory(); renderThresholds(); renderRoles(); renderScorecards();
 });
 vscode.postMessage({ type: 'ready' });
 </script></body></html>`;

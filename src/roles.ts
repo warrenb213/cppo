@@ -1,5 +1,5 @@
 import type { Worker } from './delegate';
-import type { UsageEntry } from './usage';
+import type { UsageEntry, UsageWindow } from './usage';
 
 /**
  * Roles: what a worker is for, decided by the user once instead of by the lead
@@ -75,6 +75,8 @@ export interface RolePolicy {
   skip5hPct: number;
   /** …or of a weekly window. */
   skipWeeklyPct: number;
+  /** Prefer the least-full plan among entries below the thresholds. */
+  spreadLoad?: boolean;
 }
 
 export const DEFAULT_SKIP_5H = 95;
@@ -280,6 +282,7 @@ export function effectivePolicy(saved: RolePolicy | undefined, workers: Worker[]
   return {
     skip5hPct: saved.skip5hPct ?? DEFAULT_SKIP_5H,
     skipWeeklyPct: saved.skipWeeklyPct ?? DEFAULT_SKIP_WEEKLY,
+    spreadLoad: saved.spreadLoad === true,
     roles: CATALOG.map((def) => {
       const mine = saved.roles.find((r) => r.id === def.id);
       const fromTemplate = template.roles.find((r) => r.id === def.id)!;
@@ -302,6 +305,14 @@ export interface Candidate {
 export interface Skip {
   worker: string;
   reason: string;
+}
+
+/** Current plan windows for this model, excluding another Codex model's quota bucket. */
+export function workerWindows(w: Pick<Worker, 'kind' | 'model' | 'usageScope'>, usage?: UsageEntry, now = Date.now()): UsageWindow[] {
+  const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
+  return (usage?.windows ?? []).filter((win) => (!win.scope || win.scope === w.usageScope) &&
+    (!win.resetsAt || win.resetsAt > now) &&
+    (w.kind !== 'codex' || !win.label.includes(': ') || norm(win.label.split(': ')[0]).includes(norm(w.model))));
 }
 
 /**
@@ -346,8 +357,7 @@ export function candidates(
     const u = usage(w.providerName);
     let over: string | undefined;
     let pressure = 0;
-    for (const win of u?.windows ?? []) {
-      if (win.scope && win.scope !== w.usageScope) continue;
+    for (const win of workerWindows(w, u)) {
       const weekly = /week/i.test(win.label);
       const limit = weekly ? policy.skipWeeklyPct : /5 hour|hour/i.test(win.label) ? policy.skip5hPct : 100;
       pressure = Math.max(pressure, win.usedPct / Math.max(limit, 1));
@@ -361,6 +371,7 @@ export function candidates(
       ok.push(c);
     }
   }
+  if (policy.spreadLoad) ok.sort((a, b) => a.pressure - b.pressure);
   later.sort((a, b) => a.pressure - b.pressure);
   return { order: [...ok, ...later].map(({ worker, effort }) => ({ worker, effort })), skipped };
 }
@@ -386,3 +397,10 @@ export function clampEffort(effort: Effort | undefined, supported: string[] | un
 
 /** Effort as a thinking budget, for workers on the Messages API (Z.ai, gateways). */
 export const THINKING_BUDGET: Record<Effort, number> = { low: 0, medium: 4_096, high: 12_288, xhigh: 20_480, max: 32_000 };
+
+/** Queue only when every candidate is unavailable solely because of its plan, with a known future reset. */
+export function resetWait(entries: Array<{ quota: boolean; until?: number; reason: string }>, now = Date.now()): { until: number; reason: string } | undefined {
+  if (!entries.length || entries.some((e) => !e.quota)) return undefined;
+  const resets = entries.flatMap((e) => e.until && e.until > now ? [e.until] : []);
+  return resets.length ? { until: Math.min(...resets), reason: entries.map((e) => e.reason).join('; ') } : undefined;
+}
