@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.25.1 — 2026-12-09
+
+### Fixed
+
+- **Google AI swarms use your enabled workers.** A Gemini lead put Claude Opus 5.5 members on six of nine team runs even though only Gemini workers were enabled for agent tasks. Team instructions now list the exact model and thinking-level choices you enabled, plus the lead's own model, and repeat them when continuing.
+- **Off-list swarm members are reported.** If the lead still picks another model, CPPO warns once per task, marks the swarm call in the transcript and names the member and model in the final report, including a later model switch. The record survives restarts; replaying a log doesn't show the warning again.
+- **Quota hand-off blocks the group that ran out.** A Claude Opus member's exhausted quota used to block healthy Gemini workers for hours. Google AI quota errors now refresh usage first and block the full model groups; if only a member's group is exhausted, the Gemini lead can take over again and is told which quota ran out. The 10-minute watch checks the lead and enabled swarm members' groups, and blocks the group that reached the hand-off share.
+
 ## 1.25.0 — 2026-12-07
 
 ### Added

@@ -320,10 +320,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     (): { url: string; token: string } | undefined => workers.workerAccess(),
     (worker: string, inTok: number, outTok: number): void => workers.usage.count(worker, 'task', inTok, outTok),
     {
-      exhausted: (worker, until, why) => workers.exhausted(worker, until, why),
+      exhausted: (worker, until, why, scopes) => workers.exhausted(worker, until, why, scopes),
       blocked: (worker) => workers.blocked(worker),
       next: (role, exclude) => workers.next(role, exclude),
-      pressure: (worker) => workers.pressure(worker),
+      pressure: (worker, scopes) => workers.pressure(worker, scopes),
     }
   );
   const workers: DelegateServer = new DelegateServer(providers, () => providers.ownConfigDir(), agentTasks);

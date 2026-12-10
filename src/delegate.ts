@@ -909,8 +909,8 @@ export class DelegateServer implements vscode.Disposable {
     }
   }
 
-  private planKey(w: Worker): string {
-    return `${w.providerName}|${w.kind === 'google' ? w.usageScope ?? '' : ''}`;
+  private planKey(w: Worker, scope = w.usageScope): string {
+    return `${w.providerName}|${w.kind === 'google' ? scope ?? '' : ''}`;
   }
 
   blocked(workerId: string): string | undefined {
@@ -934,18 +934,48 @@ export class DelegateServer implements vscode.Disposable {
   }
 
   /** The fullest current window of a worker's plan that applies to it (its Google model group; for Codex, not another model's bucket). */
-  private fullestWindow(w: Worker, usage: UsageEntry): UsageWindow | undefined {
+  private fullestWindow(w: Worker, usage: UsageEntry, scopes?: string[]): UsageWindow | undefined {
     // Codex lists model-specific buckets as "<limit name>: per 5 hours": only this model's own count here,
     // so a full bucket of another model can't stop a healthy run.
     const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
     const ownBucket = (label: string) => w.kind !== 'codex' || !label.includes(': ') || norm(label.split(': ')[0]).includes(norm(w.model));
-    const windows = usage.windows.filter((win) => (!win.scope || win.scope === w.usageScope) && ownBucket(win.label) &&
+    const windows = usage.windows.filter((win) => (!win.scope || (w.kind === 'google' && scopes ? scopes.includes(win.scope) : win.scope === w.usageScope)) && ownBucket(win.label) &&
       (!win.resetsAt || win.resetsAt > Date.now()));
     return windows.reduce<UsageWindow | undefined>((a, b) => !a || b.usedPct > a.usedPct ? b : a, undefined);
   }
 
-  async exhausted(workerId: string, until: number | undefined, why: string): Promise<number> {
+  async exhausted(workerId: string, until: number | undefined, why: string, scopes?: string[]): ReturnType<QuotaHooks['exhausted']> {
     const w = this.source.workers().find((x) => x.id === workerId);
+    if (w?.kind === 'google') {
+      // agy's quota error doesn't identify the member's model group. Read usage BEFORE marking
+      // anything, so a Claude member's full window cannot block a healthy Gemini lead.
+      const before = this.usage.get(w.providerName);
+      let usage: UsageEntry | undefined;
+      try {
+        await this.refreshUsage(true, w.providerId);
+        const fresh = this.usage.get(w.providerName);
+        if (fresh && fresh !== before) usage = fresh;
+      } catch (err) {
+        log(`workers: ${workerId}: quota reset read failed — ${(err as Error).message}`);
+      }
+      const full = usage?.windows.filter((win) => win.usedPct >= 99.5 && (!win.resetsAt || win.resetsAt > Date.now())) ?? [];
+      const allScopes = [...new Set([w.usageScope ?? '', ...this.source.googleModels(w.providerId).map((m) => m.usageScope)])];
+      const detected = [...new Set(full.flatMap((win) => win.scope ? [win.scope] : allScopes))];
+      // Explicit scopes are the proactive watch's evidence (or a restored block), even below 99.5%.
+      const blockedScopes = scopes?.length ? scopes : detected.length ? detected : [w.usageScope ?? ''];
+      let latest = 0;
+      for (const scope of blockedScopes) {
+        const window = usage ? this.fullestWindow(w, usage, [scope]) : undefined;
+        const fallback = until && until > Date.now() ? until : Date.now() + 60 * 60_000;
+        const reset = !scopes?.length && !detected.length && until && until > Date.now() ? until : window?.resetsAt ?? fallback;
+        const key = this.planKey(w, scope);
+        const marked = Math.max(this.exhaustedPlans.get(key) ?? 0, reset);
+        this.exhaustedPlans.set(key, marked);
+        latest = Math.max(latest, marked);
+        log(`workers: ${workerId}: ${w.providerName} (${scope} models) quota used up — resets ${new Date(marked).toISOString()} — ${why}`);
+      }
+      return { until: latest, scopes: blockedScopes };
+    }
     const key = w ? this.planKey(w) : undefined;
     const previous = key ? this.exhaustedPlans.get(key) ?? 0 : 0;
     // Block before the forced read awaits I/O, so another call cannot enter this plan meanwhile.
@@ -966,7 +996,7 @@ export class DelegateServer implements vscode.Disposable {
       this.exhaustedPlans.set(key, until);
       log(`workers: ${workerId}: ${this.blocked(workerId)} — ${why}`);
     }
-    return until;
+    return { until, scopes: [] };
   }
 
   async next(role: string, exclude: string[]): ReturnType<QuotaHooks['next']> {
@@ -982,15 +1012,16 @@ export class DelegateServer implements vscode.Disposable {
     } : undefined;
   }
 
-  async pressure(workerId: string): ReturnType<QuotaHooks['pressure']> {
+  async pressure(workerId: string, scopes?: string[]): ReturnType<QuotaHooks['pressure']> {
     const w = this.source.workers().find((x) => x.id === workerId);
     if (!w || !(w.kind === 'login' || w.kind === 'google' || (w.kind === 'codex' && w.plan) || w.preset === 'zai')) return undefined;
     const before = this.usage.get(w.providerName);
     await this.refreshUsage(true, w.providerId);
     const usage = this.usage.get(w.providerName);
     if (!usage || usage === before) return undefined; // a failed forced read cannot justify stopping work
-    const fullest = this.fullestWindow(w, usage);
-    return fullest ? { pct: fullest.usedPct, label: `${w.providerName} ${fullest.label}`, resetsAt: fullest.resetsAt } : undefined;
+    const fullest = this.fullestWindow(w, usage, scopes);
+    return fullest ? { pct: fullest.usedPct, label: `${w.providerName} ${fullest.label}`, resetsAt: fullest.resetsAt,
+      scope: w.kind === 'google' ? fullest.scope ?? w.usageScope : undefined } : undefined;
   }
 
   /** Plan usage, freshened when older than five minutes (or now, with `force`). A filter reads only that provider. */

@@ -48,7 +48,7 @@ export interface AgentRunSpec {
   /** Codex only: how to run it. */
   codex?: CodexContext;
   /** Google AI only: its CLI context and real model families. */
-  google?: { ctx: AgyContext; models: AgyModel[] };
+  google?: { ctx: AgyContext; models: AgyModel[]; allowed: string[] };
   /** The model id the runner should use, as the provider names it (e.g. "glm-5.3[1m]", "gpt-6.1-sol"). */
   runModel: string;
   /** settings.json for the run — no secrets. */
@@ -60,14 +60,14 @@ export interface AgentRunSpec {
 }
 
 export interface QuotaHooks {
-  /** Block this plan (Google: its usage scope), inferring an unknown reset from fresh usage or one hour. */
-  exhausted(workerId: string, until: number | undefined, why: string): Promise<number>;
+  /** Google errors first read usage to identify exhausted scopes; explicit scopes target proactive stops. */
+  exhausted(workerId: string, until: number | undefined, why: string, scopes?: string[]): Promise<{ until: number; scopes: string[] }>;
   /** Why this worker's plan is blocked now, including its reset time. */
   blocked(workerId: string): string | undefined;
   /** Role-chain order, excluding tried, blocked and unavailable workers. */
   next(role: string, exclude: string[]): Promise<{ worker: string; effort?: Effort; note: string } | undefined>;
   /** Forced usage read of this provider alone; the fullest matching plan window. */
-  pressure(workerId: string): Promise<{ pct: number; label: string; resetsAt?: number } | undefined>;
+  pressure(workerId: string, scopes?: string[]): Promise<{ pct: number; label: string; resetsAt?: number; scope?: string } | undefined>;
 }
 
 /** Plan exhaustion, rather than a transient request/minute rate limit. Only trust relative resets. */
@@ -136,7 +136,7 @@ interface Task {
   report?: string;
   error?: string;
   runnerError?: string;
-  quota?: { message: string; until?: number; at: number; proactive: boolean };
+  quota?: { message: string; until?: number; at: number; proactive: boolean; scopes?: string[] };
   handedOffTo?: string;
   handedOffFrom?: string;
   tried?: string[];
@@ -169,6 +169,14 @@ interface Task {
   conversationId?: string;
   /** Google swarm members and invoke_subagent conversations (unique; excludes the lead). */
   memberConversationIds?: string[];
+  /** Swarm policy and current membership survive log replay and extension restarts. */
+  swarmAllowed?: string[];
+  swarmMembers?: Record<string, string>;
+  /** Allowed slug to quota group, plus the lead's own group. */
+  swarmScopes?: Record<string, string>;
+  googleScope?: string;
+  offModel?: Array<{ name: string; model: string; display?: string; at: number }>;
+  offModelWarned?: boolean;
   denied?: AgyDenied[];
   continuations?: number;
   refusedActions?: AgyDenied[];
@@ -363,17 +371,54 @@ const IDENTITY = {
 };
 
 /** For a task built on one that didn't finish: where that run stopped. */
-function continuation(pred: Task | undefined): string {
+function continuation(pred: Task | undefined, successor?: Task): string {
   if (!pred || pred.status === 'done') return '';
+  const memberQuota = pred.runner === 'google' && pred.googleScope && pred.quota?.scopes?.length && !pred.quota.scopes.includes(pred.googleScope);
   return (
     (pred.quota
-      ? ` The previous worker ${pred.worker} ${pred.quota.proactive ? `was stopped at ${pressureDescription(pred.quota.message)} so you could take over before its plan ran out` : "ran out of its plan's quota"}. ` +
+      ? (memberQuota
+        ? ` The previous run stopped because ${quotaGroups(pred.quota.scopes!)} quota ${pred.quota.proactive ? 'reached the hand-off threshold' : 'ran out'}, not this worker's. `
+        : ` The previous worker ${pred.worker} ${pred.quota.proactive ? `was stopped at ${pressureDescription(pred.quota.message)} so you could take over before its plan ran out` : "ran out of its plan's quota"}. `) +
         'Its changes so far are in this copy and may be half-done; an edit may have been cut off. Check the state first (build/tests if you can run commands), then finish the task, reporting what you found and did.'
       : '') +
     ` This continues task ${pred.id}, which ended before it finished (${pred.error ?? pred.status}); its changes are already ` +
     'in this copy.' +
-    (pred.lastText ? ` Its last message:\n<previous_run>\n${pred.lastText.slice(0, 4000)}\n</previous_run>` : '')
+    (pred.lastText ? ` Its last message:\n<previous_run>\n${pred.lastText.slice(0, 4000)}\n</previous_run>` : '') +
+    (successor?.runner === 'google' && successor.team ? swarmModelList(successor.swarmAllowed) : '')
   );
+}
+
+function quotaGroups(scopes: string[]): string {
+  return scopes.map((s) => s === 'third-party' ? "the third-party (Claude/GPT) models'" : s === 'gemini' ? "the Gemini models'" : s).join(' and ');
+}
+
+function swarmAllowedModels(google: NonNullable<AgentRunSpec['google']>, lead: string): string[] {
+  return [...new Set(google.models.filter((m) => m.id === lead || google.allowed.includes(m.id)).flatMap((m) => Object.values(m.slugs)))];
+}
+
+function swarmModelList(allowed: string[] | undefined): string {
+  return allowed ? ` Put workers only on these models: ${allowed.join(', ')}; pick the level that fits each part.` : '';
+}
+
+function swarmInstructions(allowed: string[] | undefined, models: AgyModel[]): string {
+  if (!allowed) return ''; // Tasks saved before the worker policy was recorded.
+  const excluded = models.filter((m) => !Object.values(m.slugs).some((s) => allowed.includes(s)));
+  const vendors = [excluded.some((m) => m.vendor === 'claude') ? 'Claude' : '', excluded.some((m) => m.vendor === 'gpt') ? 'GPT' : ''].filter(Boolean);
+  return swarmModelList(allowed) +
+    ` Don't use other models that swarm lists${vendors.length ? ` (such as ${vendors.join(' or ')} models)` : ''}: the user hasn't enabled them as workers, and they may draw on a separate quota.`;
+}
+
+/** Only enabled members can make a healthy lead stop for another quota group. */
+function swarmQuotaScopes(t: Task): string[] | undefined {
+  if (t.runner !== 'google' || !t.team || !t.googleScope) return undefined;
+  return [...new Set([t.googleScope, ...Object.values(t.swarmMembers ?? {})
+    .filter((slug) => t.swarmAllowed?.includes(slug))
+    .map((slug) => t.swarmScopes?.[slug]).filter((scope): scope is string => !!scope)])];
+}
+
+function stringRecord(value: unknown): Record<string, string> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? Object.fromEntries(Object.entries(value).filter((entry): entry is [string, string] => typeof entry[1] === 'string')) : undefined;
 }
 
 interface TranscriptMember {
@@ -563,7 +608,7 @@ function codexTranscript(ev: CodexEvent, members = new Map<string, TranscriptMem
 }
 
 /** Google's stream-json log as tool calls, completed agent messages and the result. */
-function googleTranscript(ev: AgyEvent, text: Map<number, string>, members = new Map<string, TranscriptMember>()): string[] {
+function googleTranscript(ev: AgyEvent, text: Map<number, string>, members = new Map<string, TranscriptMember>(), allowed?: string[]): string[] {
   if (ev.event === 'init') return [`_Google AI run started · ${ev.init?.model ?? '?'} · edit-only._`];
   const step = ev.step_update;
   if (ev.event === 'step_update' && step) {
@@ -579,6 +624,9 @@ function googleTranscript(ev: AgyEvent, text: Map<number, string>, members = new
         fence(clip(JSON.stringify(step.tool_info?.parameters ?? {}, null, 2), 2000), 'json'),
         member ? memberMarker(member) : '',
         step.tool_info?.output ? details('Result', fence(clip(step.tool_info.output, 3000))) : '',
+        // Only where a member is added or switched; status snapshots would repeat it.
+        ...(Array.isArray(googleSwarmOutput(ev)?.members) ? [] : googleSwarmMembers(ev)).filter((m) => allowed && !allowed.includes(m.model))
+          .map((m) => `⚠ ${m.name} is on ${m.model}, which isn't an enabled worker.`),
       ];
     }
   }
@@ -592,13 +640,28 @@ function googleTranscript(ev: AgyEvent, text: Map<number, string>, members = new
   return [];
 }
 
-function googleSwarmAdded(ev: AgyEvent): { conversation_id: string; [key: string]: unknown } | undefined {
+function googleSwarmOutput(ev: AgyEvent): Record<string, unknown> | undefined {
   const step = ev.step_update;
   if (step?.step_type !== 'tool' || (step.tool_name ?? step.tool_info?.name) !== 'swarm' || !step.tool_info?.output) return undefined;
   try {
     const output = JSON.parse(step.tool_info.output);
-    return output?.status === 'added' && typeof output.conversation_id === 'string' && output.conversation_id ? output : undefined;
+    return output && typeof output === 'object' && !Array.isArray(output) ? output : undefined;
   } catch { return undefined; }
+}
+
+function googleSwarmAdded(ev: AgyEvent): { conversation_id: string; [key: string]: unknown } | undefined {
+  const output = googleSwarmOutput(ev);
+  return output?.status === 'added' && typeof output.conversation_id === 'string' && output.conversation_id
+    ? output as { conversation_id: string; [key: string]: unknown } : undefined;
+}
+
+/** Successful add/model calls and status snapshots all carry the actual selected slug. */
+function googleSwarmMembers(ev: AgyEvent): Array<{ name: string; model: string; display?: string }> {
+  const output = googleSwarmOutput(ev);
+  const entries = output?.status === 'added' || output?.status === 'switched' ? [output] : Array.isArray(output?.members) ? output.members : [];
+  // A status snapshot lists the lead itself as the "coordinator": it isn't a member.
+  return entries.filter((m) => m && typeof m.name === 'string' && typeof m.model === 'string' && m.role !== 'lead' && m.role !== 'coordinator')
+    .map((m) => ({ name: m.name, model: m.model, display: typeof m.model_display_name === 'string' ? m.model_display_name : undefined }));
 }
 
 /** Swarm versions use both TitleCase and snake_case argument names. */
@@ -890,6 +953,7 @@ export class AgentTasks implements vscode.Disposable {
 
   private quotaDescription(t: Task): string {
     if (t.quota?.proactive) return `reached ${pressureDescription(t.quota.message)} quota`;
+    if (t.runner === 'google' && t.quota?.scopes?.length) return `ran out of ${quotaGroups(t.quota.scopes)} quota`;
     const provider = this.quota?.blocked(t.worker)?.split(' quota used up')[0] ??
       (t.runner === 'google' ? 'Google AI' : t.runner === 'codex' ? 'Codex' : t.worker.split('/')[0]);
     return `ran out of ${provider} quota`;
@@ -914,6 +978,8 @@ export class AgentTasks implements vscode.Disposable {
       turns: t.turns, toolUses: t.toolUses, lastText: t.lastText, lastAction: t.lastAction,
       denied: t.denied, conversationId: t.conversationId, continuations: t.continuations,
       memberConversationIds: t.memberConversationIds, agyHome: t.agyHome ?? t.google?.ctx.home,
+      swarmAllowed: t.swarmAllowed, swarmMembers: t.swarmMembers, swarmScopes: t.swarmScopes, googleScope: t.googleScope,
+      offModel: t.offModel, offModelWarned: t.offModelWarned,
       refusedActions: t.refusedActions, outsideWrites: t.outsideWrites,
       google: t.google,
       written: [...t.written],
@@ -1022,6 +1088,11 @@ export class AgentTasks implements vscode.Disposable {
         agyHome: typeof j.agyHome === 'string' ? j.agyHome : undefined,
         conversationId: typeof j.conversationId === 'string' ? j.conversationId : undefined,
         memberConversationIds: Array.isArray(j.memberConversationIds) ? j.memberConversationIds.filter((x): x is string => typeof x === 'string') : undefined,
+        swarmAllowed: Array.isArray(j.swarmAllowed) ? j.swarmAllowed.filter((x): x is string => typeof x === 'string') : undefined,
+        swarmMembers: stringRecord(j.swarmMembers), swarmScopes: stringRecord(j.swarmScopes),
+        googleScope: typeof j.googleScope === 'string' ? j.googleScope : undefined,
+        offModel: Array.isArray(j.offModel) ? j.offModel.filter((x) => x && typeof x.name === 'string' && typeof x.model === 'string' && typeof x.at === 'number') : undefined,
+        offModelWarned: j.offModelWarned === true,
         denied: Array.isArray(j.denied) ? (j.denied as AgyDenied[]) : undefined,
         continuations: typeof j.continuations === 'number' ? j.continuations : 0,
         refusedActions: Array.isArray(j.refusedActions) ? j.refusedActions as AgyDenied[] : undefined,
@@ -1047,7 +1118,7 @@ export class AgentTasks implements vscode.Disposable {
   private async reconcileRestored(): Promise<void> {
     for (const t of [...this.tasks.values()]) {
       // Task state survives a host restart; restore its still-live plan block as well.
-      if (t.quota?.until && t.quota.until > Date.now()) await this.quota?.exhausted(t.worker, t.quota.until, t.quota.message);
+      if (t.quota?.until && t.quota.until > Date.now()) await this.quota?.exhausted(t.worker, t.quota.until, t.quota.message, t.quota.scopes);
       if (t.status === 'done' || t.status === 'failed' || t.status === 'cancelled') {
         if (t.patchFile && !fs.existsSync(t.patchFile)) {
           t.patchFile = undefined;
@@ -1287,7 +1358,7 @@ export class AgentTasks implements vscode.Disposable {
         continue;
       }
       if (t.runner === 'google') {
-        out.push(...googleTranscript(ev as unknown as AgyEvent, googleText, members));
+        out.push(...googleTranscript(ev as unknown as AgyEvent, googleText, members, t.swarmAllowed));
       } else if (t.runner === 'codex') {
         const codex = ev as CodexEvent;
         if (codex.type !== 'item.started' || (codex.item?.id && !completedItems.has(codex.item.id))) out.push(...codexTranscript(codex, members));
@@ -1658,6 +1729,10 @@ export class AgentTasks implements vscode.Disposable {
       const mcp = writeAgyMcpConfig(t.worktree, t.dir, path.join(__dirname, 'agyFiles.js'), access);
       t.agyHome = spec.google!.ctx.home;
       t.google = { ctx: spec.google!.ctx, mcp: mcp.created || Boolean(mcp.original), mcpOriginal: mcp.original, servers: mcp.servers };
+      t.swarmAllowed = swarmAllowedModels(spec.google!, spec.runModel);
+      t.swarmScopes = Object.fromEntries(spec.google!.models.flatMap((m) => Object.values(m.slugs)
+        .filter((slug) => t.swarmAllowed!.includes(slug)).map((slug) => [slug, m.usageScope])));
+      t.googleScope = spec.google!.models.find((m) => m.id === spec.runModel)?.usageScope;
       this.save(t);
       if (!mcp.servers.includes(CONSULT_SERVER)) access = undefined;
     }
@@ -1690,7 +1765,8 @@ export class AgentTasks implements vscode.Disposable {
           ? ' To search the code and its history, use the cppo-files tools: search_files, find_files, list_dir, git_log, git_show, git_diff.'
           : ' Search is not available in this run; read files by their exact path.') +
         (t.team
-          ? ' This is a team task: you coordinate a swarm. Keep it small (2–4 workers), on models that fit each part. Workers can only read and edit files by exact path: they have no search, no shell and no MCP tools — ' +
+          ? ' This is a team task: you coordinate a swarm. Keep it small (2–4 workers).' + swarmInstructions(t.swarmAllowed, spec.google!.models) +
+            ' Workers can only read and edit files by exact path: they have no search, no shell and no MCP tools — ' +
             (t.google?.servers?.includes('cppo-files')
               ? 'find what each needs with the cppo-files tools first and give them exact file paths'
               : "give them exact paths you've read") +
@@ -1706,7 +1782,7 @@ export class AgentTasks implements vscode.Disposable {
       (t.snapshotNote ? ` ${t.snapshotNote}` : '') +
       ` You have ${t.minutes} minutes and ${t.maxTurns} ${t.runner === 'codex' || t.runner === 'google' ? 'steps' : 'turns'}. Your changes so far are kept if you run out, ` +
       'but your report is not: if you might, stop in time and report what is done and what is left.' +
-      continuation(t.after ? this.tasks.get(t.after) : undefined) +
+      continuation(t.after ? this.tasks.get(t.after) : undefined, t) +
       (t.role === '2d-art' && t.runner === 'google'
         ? " Generate each image with your image generation tool. The image tool saves its files in its own folder, outside this worktree, and you can't copy them — they are collected for you afterwards: give each image a descriptive name and list the names (and what each shows) in your report."
         : t.role === '2d-art'
@@ -1780,12 +1856,13 @@ export class AgentTasks implements vscode.Disposable {
       if (!continueOnQuota() || threshold >= 100 || this.replaying || t.quotaChecking) return;
       t.quotaChecking = true;
       try {
-        const pressure = await this.quota!.pressure(t.worker);
+        const pressure = await this.quota!.pressure(t.worker, swarmQuotaScopes(t));
         if (!t.quotaWatch || t.status !== 'running' || t.ending || t.cancelling || t.quota ||
             (t.runner === 'google' && t.googleResult) || !continueOnQuota() || !pressure) return;
         const limit = vscode.workspace.getConfiguration('cppo').get<number>('agentTasks.handoffAtPct', 97);
         if (limit >= 100 || pressure.pct < limit) return;
-        t.quota = { message: `${pressure.label} at ${pressure.pct}%`, until: pressure.resetsAt, at: Date.now(), proactive: true };
+        t.quota = { message: `${pressure.label} at ${pressure.pct}%`, until: pressure.resetsAt, at: Date.now(), proactive: true,
+          scopes: t.runner === 'google' && pressure.scope ? [pressure.scope] : undefined };
         t.error = `stopped at ${pressure.pct}% of ${pressure.label} so another worker can take over`;
         this.save(t);
         this.kill(t);
@@ -2010,7 +2087,7 @@ export class AgentTasks implements vscode.Disposable {
           (t.google.servers?.includes('cppo-files') ? '; use the cppo-files tools to search the code and git history' : '; search is unavailable, so read files by their exact path') +
           '. Carry on with the task from where you stopped, without that action, ' +
           (t.team ? 'coordinate your existing swarm, check their edits yourself' : 'do the work yourself in this conversation') +
-          ', and end with your report.';
+          ', and end with your report.' + (t.team ? swarmModelList(t.swarmAllowed) : '');
         const logFd = fs.openSync(path.join(t.dir, 'log.jsonl'), 'a', 0o600);
         try {
           const child = await this.spawnGoogleSegment(t, [`-p=${prompt}`], remaining, logFd, t.conversationId);
@@ -2079,11 +2156,28 @@ export class AgentTasks implements vscode.Disposable {
     }
     if (ev.event === 'step_update' && step) {
       const members = [...(step.subagent_info?.subagents ?? [])];
-      if (step.step_type === 'tool' && (step.tool_name ?? step.tool_info?.name) === 'swarm' && step.tool_info?.output) {
-        try {
-          const output = JSON.parse(step.tool_info.output);
-          if (output?.status === 'added' && typeof output.conversation_id === 'string') members.push(output);
-        } catch { /* swarm output is not always JSON */ }
+      const added = googleSwarmAdded(ev);
+      if (added) members.push(added);
+      const swarm = googleSwarmOutput(ev);
+      if (Array.isArray(swarm?.members)) t.swarmMembers = {}; // A status response describes current membership.
+      if (swarm?.status === 'removed' && typeof swarm.name === 'string') delete t.swarmMembers?.[swarm.name];
+      for (const member of googleSwarmMembers(ev)) {
+        t.swarmMembers ??= {};
+        t.swarmMembers[member.name] = member.model;
+        if (!t.swarmAllowed || t.swarmAllowed.includes(member.model)) continue;
+        t.offModel ??= [];
+        const previous = t.offModel.find((m) => m.name === member.name && m.model === member.model);
+        if (previous) {
+          previous.display ??= member.display;
+          continue;
+        }
+        t.offModel.push({ ...member, at: Date.now() });
+        const warning = `Task ${t.id}: the Google AI lead put swarm member ${member.name} on ${member.display ?? member.model}, which isn't an enabled worker.`;
+        log(warning);
+        if (!this.replaying && !t.offModelWarned) {
+          t.offModelWarned = true;
+          void vscode.window.showWarningMessage(warning);
+        }
       }
       for (const member of members) {
         const id = member.conversation_id;
@@ -2372,6 +2466,12 @@ export class AgentTasks implements vscode.Disposable {
     if (t.team) {
       t.report = `${t.report ?? ''}\n\nTeam mode: ${t.teamMembers !== undefined ? `${t.teamMembers} agents besides the lead (their tokens are included).` : 'subagents/workflows (their tokens are included).'}`;
     }
+    if (t.offModel?.length) {
+      t.report = `${t.report ?? ''}\n\nSwarm members on models that aren't enabled workers: ` + t.offModel.map((m) => {
+        const current = t.swarmMembers?.[m.name];
+        return `${m.name} on ${m.display ?? m.model}${current && current !== m.model ? ` (later moved to ${current})` : ''}`;
+      }).join(', ') + '.';
+    }
     t.ended = Date.now();
     t.child = undefined;
     log(`agent task ${t.id}: ${t.status}${t.error && t.status !== 'done' ? ` (${t.error})` : ''} in ${Math.round((t.ended - t.started) / 1000)} s, ${t.turns} ${t.runner === 'codex' || t.runner === 'google' ? 'steps' : 'turns'}, ${t.files?.length ?? 0} files changed`);
@@ -2394,10 +2494,15 @@ export class AgentTasks implements vscode.Disposable {
 
   private async handoff(t: Task): Promise<void> {
     if (!t.quota || t.cancelling || !this.quota) return;
-    t.quota.until = await this.quota.exhausted(t.worker, t.quota.until, t.quota.message);
+    const blocked = await this.quota.exhausted(t.worker, t.quota.until, t.quota.message, t.quota.scopes);
+    t.quota.until = blocked.until;
+    t.quota.scopes = blocked.scopes;
     this.save(t);
     if (!continueOnQuota() || t.handedOffTo) return;
-    const tried = [...new Set([...(t.tried ?? []), t.worker])];
+    const leadUsable = t.runner === 'google' && t.googleScope && !blocked.scopes.includes(t.googleScope);
+    const tried = leadUsable
+      ? (t.tried ?? []).filter((worker) => worker !== t.worker)
+      : [...new Set([...(t.tried ?? []), t.worker])];
     let count = 0;
     let prev = t;
     const seen = new Set([t.id]);

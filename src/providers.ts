@@ -1027,7 +1027,7 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
       if (!ctx) return undefined;
       // A signed-out `agy -p` doesn't fail: it starts a browser sign-in and hangs. Never launch it signed out.
       if (!(await agySignedIn(ctx))) throw new Error(`Google AI isn't signed in for ${p.name} — sign in under "Edit or Remove a Provider".`);
-      return { runner: 'google', runModel: w.model, settings: {}, secretEnv: {}, google: { ctx, models: p.googleModels ?? [] } };
+      return { runner: 'google', runModel: w.model, settings: {}, secretEnv: {}, google: { ctx, models: p.googleModels ?? [], allowed: p.agentWorkers ?? [] } };
     }
     if (isCodex(p)) {
       const codex = await this.codexContext(p.id);
