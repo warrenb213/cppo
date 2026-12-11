@@ -80,6 +80,7 @@ function activateUnsupported(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('cppo.addProvider', explain),
     vscode.commands.registerCommand('cppo.editProvider', explain),
     vscode.commands.registerCommand('cppo.setupProject', explain),
+    vscode.commands.registerCommand('cppo.saveCapturesAsReferences', explain),
     vscode.commands.registerCommand('cppo.suggestBriefingLessons', explain),
     vscode.commands.registerCommand('cppo.showStatus', explain),
     vscode.commands.registerCommand('cppo.showLog', () => showLog())
@@ -239,6 +240,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     cmd('cppo.showAgentTasks', () => agentTasks.showInteractive()),
     cmd('cppo.editProjectBriefing', () => editProjectBriefing()),
     cmd('cppo.setupProject', () => projectSetup.run()),
+    cmd('cppo.saveCapturesAsReferences', () => projectSetup.saveCaptures()),
     cmd('cppo.suggestBriefingLessons', () => briefingLessons.suggest()),
     // The account hover links each task and worker to its transcripts.
     cmd('cppo.showAgentTaskTranscript', (id?: string) => (id ? transcripts.openTask(id) : transcripts.pick())),
@@ -340,7 +342,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }
   );
   const workers: DelegateServer = new DelegateServer(providers, () => providers.ownConfigDir(), agentTasks);
-  const projectSetup = new ProjectSetup(context, agentTasks, workers);
+  const projectSetup = new ProjectSetup(context, agentTasks, workers, () => {
+    const own = providers.ownConfigDir();
+    return [...(own ? [own] : []), ...registry.list().map((a) => a.dir), ...allWorkingDirs()];
+  });
   const briefingLessons = new BriefingLessons(context.globalState, workers, agentTasks);
   workers.briefingLessonsLine = () => briefingLessons.metricLine();
   const transcripts: Transcripts = new Transcripts(agentTasks, workers);

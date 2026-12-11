@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as crypto from 'crypto';
-import { spawn, ChildProcess } from 'child_process';
+import { execFile, spawn, ChildProcess } from 'child_process';
 import { distantReset, type TaskView } from './handoff';
 import { compactDiff, diffPage, filterDiff, inlineDiff } from './taskDiff';
 import { workingRoot } from './workdir';
@@ -165,6 +165,7 @@ export interface StartOptions {
   tried?: string[]; handedOffFrom?: string; handoffNote?: string; lineReason?: LineReason;
   checks?: boolean; checkConfig?: CheckConfig; review?: boolean;
   visualInputs?: string[];
+  briefingDraft?: boolean;
   waitUntil?: number; waitReason?: string; routeWorker?: string;
   id?: string; repo?: string; base?: string; overlay?: string; resolves?: string[]; conflictNote?: string; conflictedFiles?: string[]; snapshotNote?: string;
   planId?: string; planKey?: string; planKind?: 'step' | 'integration' | 'checks' | 'review';
@@ -244,6 +245,8 @@ interface Task {
   handedOffFrom?: string;
   /** Why this successor was started; older saved successors were quota hand-offs. */
   lineReason?: LineReason;
+  /** Setup consumes this result in its own accept/edit flow, without applying the patch. */
+  briefingDraft?: boolean;
   skipChecks?: boolean;
   skipReview?: boolean;
   checkConfig?: CheckConfig;
@@ -1173,6 +1176,21 @@ export class AgentTasks implements vscode.Disposable {
     return { text: diff.trim() ? diffPage(diff, offset, maxChars) : paths?.length ? `No changes in ${id} match those paths.` : `No file changes for ${id}.` };
   }
 
+  /** Read only the regular-file draft from the collected commit; never apply any task changes. */
+  async readBriefingDraft(id: string): Promise<string | undefined> {
+    const original = this.tasks.get(id);
+    const t = original && this.latest(original);
+    if (!t?.briefingDraft || !this.terminal(id) || t.status !== 'done' || t.error || !t.result) return undefined;
+    const file = '.cppo/briefing-draft.md';
+    if (!this.continuationLine(t).some((part) => part.files?.includes(file))) return undefined;
+    const entry = await git(t.repo, ['ls-tree', t.result, '--', file], undefined, { timeoutMs: 5_000 });
+    if (!/^100(?:644|755) blob /.test(entry)) return undefined;
+    return new Promise((resolve) => {
+      execFile('git', ['show', `${t.result}:${file}`], { cwd: t.repo, timeout: 5_000, maxBuffer: 64 * 1024 },
+        (err, stdout) => resolve(err || !stdout.trim() ? undefined : clipBriefing(stdout, 12 * 1024)));
+    });
+  }
+
   private partDiffs(parts: Task[], paths?: string[]): string {
     return parts.map((part) => {
       const diff = part.patchFile ? filterDiff(fs.readFileSync(part.patchFile, 'utf8'), paths) : '';
@@ -1281,7 +1299,7 @@ export class AgentTasks implements vscode.Disposable {
       tried: t.tried, handoffNote: t.handoffNote, lineReason: t.lineReason,
       skipChecks: t.skipChecks, checkConfig: t.checkConfig, phase: t.phase, checks: t.checks, checkFixPending: t.checkFixPending,
       visualInputs: t.visualInputs,
-      skipReview: t.skipReview, review: t.review, reviewRounds: t.reviewRounds, reviewParts: t.reviewParts, afterReview: t.afterReview, fixReason: t.fixReason,
+      briefingDraft: t.briefingDraft, skipReview: t.skipReview, review: t.review, reviewRounds: t.reviewRounds, reviewParts: t.reviewParts, afterReview: t.afterReview, fixReason: t.fixReason,
       recorded: t.recorded, waitUntil: t.waitUntil, waitReason: t.waitReason, resetWaits: t.resetWaits, routeWorker: t.routeWorker,
       resetRoutePending: t.resetRoutePending, outcomePending: t.outcomePending,
       deliveredAt: t.deliveredAt,
@@ -1756,6 +1774,7 @@ export class AgentTasks implements vscode.Disposable {
       handedOffTo: typeof j.handedOffTo === 'string' ? j.handedOffTo : undefined,
       handedOffFrom: typeof j.handedOffFrom === 'string' ? j.handedOffFrom : undefined,
       lineReason: ['checks', 'review', 'resolve', 'integration'].includes(String(j.lineReason)) ? j.lineReason as LineReason : j.handedOffFrom ? 'quota' : undefined,
+      briefingDraft: j.briefingDraft === true,
       skipChecks: j.skipChecks === true,
       skipReview: j.skipReview === true,
       checkConfig: j.checkConfig && typeof (j.checkConfig as CheckConfig).command === 'string' ? j.checkConfig as CheckConfig : undefined,
@@ -2110,6 +2129,10 @@ export class AgentTasks implements vscode.Disposable {
   private render(): void {
     if (!this.disposed) this.advancePlans();
     if (this.replaying > 0) return; // a replayed log paints no intermediate states
+    // Internal setup results are handled by the draft dialog, including failures and cancellations.
+    for (const t of this.tasks.values()) {
+      if (t.briefingDraft && !t.applied && this.terminal(t.id)) this.markApplied(this.continuationLine(t));
+    }
     this.onDidChange.fire();
   }
 
@@ -2612,6 +2635,7 @@ export class AgentTasks implements vscode.Disposable {
       runner: initialSpec.runner ?? 'claude', model: initialSpec.runModel,
       role: opts.role, effort: clampEffort(opts.explicitEffort ?? opts.effort, initialSpec.efforts) as Effort | undefined, explicitEffort: opts.explicitEffort, team: opts.team === true,
       tried: opts.tried ?? [worker], handedOffFrom: opts.handedOffFrom, handoffNote: opts.handoffNote,
+      briefingDraft: opts.briefingDraft ?? predecessor?.briefingDraft,
       lineReason: opts.lineReason, skipChecks: opts.checks === false, checkConfig: opts.checkConfig ?? this.checkSettings(repo),
       visualInputs: opts.visualInputs ?? predecessor?.visualInputs,
       skipReview: opts.review === false || Boolean(opts.handedOffFrom && pred?.skipReview),
@@ -3504,6 +3528,16 @@ export class AgentTasks implements vscode.Disposable {
         }
       }
       await git(t.worktree, ['add', '-A']);
+      // The draft is an internal artifact even when .cppo is ignored or written with a shell redirect.
+      if (t.briefingDraft) {
+        const draft = path.join(t.worktree, '.cppo', 'briefing-draft.md');
+        try {
+          if (fs.lstatSync(draft).isFile()) {
+            await git(t.worktree, ['add', '-f', '--', '.cppo/briefing-draft.md']);
+            t.written.add('.cppo/briefing-draft.md');
+          }
+        } catch { /* A missing draft falls back to a consultation in setup. */ }
+      }
       // Changes to files that existed land; new files only if the worker wrote
       // them with its file tools — a cache or build output from its own checks
       // (e.g. __pycache__) is reported, not applied.
@@ -3621,7 +3655,8 @@ export class AgentTasks implements vscode.Disposable {
     t.quota.until = blocked.until;
     t.quota.scopes = blocked.scopes;
     this.save(t);
-    if (!continueOnQuota() || t.handedOffTo) return;
+    // Setup has a bounded exploration window and falls back to a consultation on failure.
+    if (t.briefingDraft || !continueOnQuota() || t.handedOffTo) return;
     const leadUsable = t.runner === 'google' && t.googleScope && !blocked.scopes.includes(t.googleScope);
     const tried = leadUsable
       ? (t.tried ?? []).filter((worker) => worker !== t.worker)

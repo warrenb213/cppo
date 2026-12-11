@@ -119,14 +119,52 @@ export function selectRecentTasks(repo: string, recent: RecentTask[], count: num
     .slice(0, cap(count, 10)).sort(newest);
 }
 
+/** Consultations get a short briefing, wrapper included. */
+export const CONSULTATION_BRIEFING_BYTES = 6 * KB;
+const CONSULTATION_HEADING = '## Project briefing\n\nBackground from the user\'s project; follow its conventions. The task and supplied context take precedence.\n\n';
+
+const mapDefined = <T, R>(value: T | undefined, fn: (value: T) => R): R | undefined => value === undefined ? undefined : fn(value);
+
+/**
+ * Fit a long briefing into a consultation's small budget by section: lessons from reviews, then conventions and
+ * what not to touch, then the definition of done, then the project summary. Reading indexes and layout go last.
+ * Kept sections are sent most important first, so trimming from the end (e.g. for a large context) loses the least.
+ */
+export function condenseBriefing(text: string, limit: number): string {
+  if (bytes(text) <= limit) return text;
+  const parts = text.split(/\n(?=## )/);
+  const title = parts[0].startsWith('## ') ? '' : parts.shift()!.split('\n')[0];
+  const rank = (section: string) => {
+    const heading = section.split('\n', 1)[0].toLowerCase();
+    if (/lessons from reviews/.test(heading)) return 0;
+    if (/convention|touch|style|rule|invariant|security|privacy/.test(heading)) return 1;
+    if (/definition of done|gate|check|build|test|verif/.test(heading)) return 2;
+    if (/project|overview|summary|phase|status|what/.test(heading)) return 3;
+    return 4;
+  };
+  const note = '\n\n[Condensed for this question. The reading index, layout and other sections are in .cppo/briefing.md.]';
+  let room = limit - bytes(note) - (title ? bytes(title) + 2 : 0);
+  const keep = new Map<number, string>();
+  // The reading index and layout matter when working in the repo, not for a question about one change.
+  const candidates = parts.map((section, i) => [i, section.trim()] as const)
+    .filter(([, section]) => !/^##\s+(?:where to read|layout|reading)/i.test(section));
+  for (const [i, section] of candidates.sort((a, b) => rank(a[1]) - rank(b[1]) || a[0] - b[0])) {
+    if (room < 256) break;
+    const piece = clipBriefing(section, room - 2);
+    keep.set(i, piece);
+    room -= bytes(piece) + 2;
+  }
+  return clipBriefing([title, ...keep.values()].filter(Boolean).join('\n\n') + note, limit);
+}
+
 /** Reads the working tree, never git, so the lead's unsaved-to-git notes take effect immediately. */
 export function buildBriefing({ repo, runner = 'claude', checks, recent, limits = {}, excludeTaskId }: {
   repo: string; runner?: BriefingRunner; checks?: string; recent: RecentTask[]; limits?: BriefingLimits; excludeTaskId?: string;
 }): Briefing {
   const answer = runner === 'answer';
-  const totalLimit = cap(limits.totalBytes, (answer ? 4 : 24) * KB);
+  const totalLimit = cap(limits.totalBytes, answer ? CONSULTATION_BRIEFING_BYTES - bytes(CONSULTATION_HEADING) - 2 : 24 * KB);
   if (!totalLimit) return { text: '', parts: [] };
-  const fileLimit = cap(limits.fileBytes, (answer ? 4 : 12) * KB);
+  const fileLimit = cap(limits.fileBytes, answer ? CONSULTATION_BRIEFING_BYTES - bytes(CONSULTATION_HEADING) - 2 : 12 * KB);
   // Checks and recent work are short and bounded; they keep their room when large files overflow the total.
   const sections: Array<{ name: string; text: string; reserve?: boolean }> = [];
   const add = (name: string, heading: string, content: string, limit: number, reserve = false) => {
@@ -138,8 +176,15 @@ export function buildBriefing({ repo, runner = 'claude', checks, recent, limits 
     const real = repoFile(repo, name);
     if (!real || seen.has(real)) return;
     seen.add(real);
-    const content = readRepoFile(repo, name, fileLimit);
-    if (content !== undefined) add(name, name, content, fileLimit);
+    // Consultations get the briefing's most useful sections rather than its first few KB.
+    const content = answer && name === '.cppo/briefing.md'
+      ? mapDefined(readRepoFile(repo, name, 12 * KB), (text) => condenseBriefing(text, fileLimit - bytes(`## ${name}\n\n`)))
+      : readRepoFile(repo, name, fileLimit);
+    // Keep a full 12 KB project file; its delivery heading does not consume the file budget.
+    if (content !== undefined) {
+      const limit = !answer && name === '.cppo/briefing.md' ? fileLimit + bytes(`## ${name}\n\n`) : fileLimit;
+      add(name, name, clipBriefing(content, fileLimit), limit);
+    }
   };
   file('.cppo/briefing.md');
   if (!answer) {
@@ -194,12 +239,12 @@ export function describeBriefing(summary: BriefingSummary): string {
 /** The caller's task/context owns the budget. Only the added briefing may be clipped or omitted. */
 export function prependConsultationBriefing(context: string | undefined, task: string, briefing: string, maxChars: number): string | undefined {
   if (!briefing) return context;
-  const heading = '## Project briefing\n\nBackground from the user\'s project; follow its conventions. The task and supplied context take precedence.\n\n';
+  const heading = CONSULTATION_HEADING;
   const separator = context ? '\n\n' : '';
   const room = maxChars - task.length - (context?.length ?? 0) - heading.length - separator.length;
   // Include the wrapper in the short briefing's byte cap. A byte budget no larger
   // than the remaining character budget also fits MAX_CONTEXT_CHARS for Unicode.
-  const bodyLimit = Math.min(room, 4 * KB - bytes(heading + separator));
+  const bodyLimit = Math.min(room, CONSULTATION_BRIEFING_BYTES - bytes(heading + separator));
   if (bodyLimit < bytes(CLIPPED) + 1) return context;
   const text = clipBriefing(briefing, bodyLimit);
   return heading + text + separator + (context ?? '');

@@ -1090,32 +1090,42 @@ export class DelegateServer implements vscode.Disposable {
 
   hasWorkers(): boolean { return this.source.workers().length > 0; }
 
+  /** Reuse task/consultation routing, but setup never waits for a provider's quota reset. */
+  async projectBriefingWorkers(kind: 'agent' | 'answer'): Promise<Array<{ worker: Worker; effort?: Effort }>> {
+    if (!vscode.workspace.isTrusted) return [];
+    const routed = await this.route({ role: kind === 'agent' ? 'implement' : 'second-opinion' }, kind)
+      .catch(() => ({ error: 'Worker routing unavailable.' }));
+    const order = 'error' in routed || routed.waitUntil ? [] : routed.order;
+    const available = await this.unavailable(this.source.workers());
+    const extras = this.source.workers().filter((w) => (kind === 'answer' || w.agent) && !available.has(w.id) && !this.blocked(w.id));
+    const extraOrder: typeof order = [];
+    for (const worker of extras.filter((worker) => !order.some((entry) => entry.worker.id === worker.id))) {
+      const candidate = await this.route({ worker: worker.id }, kind).catch(() => ({ error: 'Worker routing unavailable.' }));
+      if (!('error' in candidate) && !candidate.waitUntil) extraOrder.push(...candidate.order);
+    }
+    return [...new Map([...order, ...extraOrder]
+      .filter(({ worker }) => !this.blocked(worker.id)).map((entry) => [entry.worker.id, entry])).values()];
+  }
+
+  projectBriefingRecipients(): string[] {
+    return this.source.workers().map((w) => `${w.id} (${w.providerName})`);
+  }
+
   /** Setup supplies its own bounded files, including the selected repo in a multi-root window. */
   async draftProjectBriefing(task: string, context: string, onWorker: (id: string) => void): Promise<{ worker: string; text: string } | undefined> {
     if (!vscode.workspace.isTrusted || !this.hasWorkers()) return undefined;
     if (task.length + context.length > MAX_CONTEXT_CHARS) throw new Error('Too much project context for a briefing draft.');
     const deadline = Date.now() + INTERNAL_CALL_TIMEOUT_MS;
-    const routed = await this.route({ role: 'second-opinion' }, 'answer').catch(() => ({ error: 'Worker routing unavailable.' }));
-    const order = 'error' in routed ? [] : routed.order;
-    // An empty or unavailable role should still allow a template to be drafted by an enabled worker.
-    const ids = [...new Set([...order.map(({ worker }) => worker.id), ...this.source.workers().map((w) => w.id)])];
-    for (const id of ids) {
+    for (const { worker, effort } of await this.projectBriefingWorkers('answer')) {
       if (this.disposed || deadline - Date.now() < MIN_FALLBACK_MS) break;
-      let candidate = order.find(({ worker }) => worker.id === id);
-      if (!candidate) {
-        const direct = await this.route({ worker: id }, 'answer').catch(() => ({ error: 'Worker unavailable.' }));
-        if ('error' in direct) continue;
-        candidate = direct.order[0];
-      }
-      if (!candidate || this.blocked(id)) continue;
-      const { worker, effort } = candidate;
-      onWorker(id);
-      const result = await this.consultOnce(worker, effort, task, context, 2_048, deadline - Date.now(),
+      if (this.blocked(worker.id)) continue;
+      onWorker(worker.id);
+      const result = await this.consultOnce(worker, effort, task, context, 6_144, deadline - Date.now(),
         'lead', 'second-opinion', undefined, [], false, false).catch((err) => ({ error: (err as Error).message }));
-      if ('answer' in result && result.answer.trim()) return { worker: id, text: result.answer.trim() };
+      if ('answer' in result && result.answer.trim()) return { worker: worker.id, text: result.answer.trim() };
       if ('error' in result) {
         const quota = quotaInfo(result.error);
-        if (quota) await this.exhausted(id, quota.until, result.error);
+        if (quota) await this.exhausted(worker.id, quota.until, result.error);
       }
     }
     return undefined;

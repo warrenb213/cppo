@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.34.1 — 2026-12-11
+
+- **Set Up This Project explains itself.** An opening message says what each of the four steps is for (checks, review mode, project briefing, visual checks), and every step is titled "Step N of 4".
+- **Check commands are suggested from the whole repository.** Setup looks up to three folders deep (a CMake project in `engine/core` is found), at the repository's own check scripts, and at CI steps. Install, publish and deploy steps are left out; a step like `npm ci && npm test` is offered as `npm test`.
+- **Each suggestion shows whether its tools are installed**, as your login shell sees them, e.g. "✓ cmake 3.28.3" or "⚠ cargo not found — install Rust (rustup) or pick another". Suggestions that will run come first, and choosing one with missing tools asks first. A login shell that takes over 8 seconds to start shows "not verified" rather than "not found".
+- **Scripts without the executable bit run through their interpreter**, keeping the script's own flags (`bash -eu ".../rungates.sh"`), so a failing step still fails the check.
+- **Visual checks suggest reference folders and capture scripts.** Folders named golden, reference or baseline come first, with picture counts and sample names. A repository that keeps only image hashes is told so and offered an empty `.cppo/visual-references` folder.
+- **New command: CPPO: Save Captures as References.** It copies pictures from a recent task or plan into the reference folder, after you confirm, so a project can start visual checks from its own captures.
+- **Project briefings are drafted from the project's real documentation.**
+  - By default a worker explores the repository as a read-only agent task, for up to 20 minutes: the README and the documents it links to, status ledgers, road maps, design notes, QA docs and recent history. You review its draft as a diff, as before; the task is never applied and is cleared from the panel. Cancelling stops it, and a failed exploration falls back to a quick draft.
+  - The quick draft (one answer, about a minute) now gets linked documents, files named like STATUS, ROADMAP, PLAN or *-PARITY, an index of every document's first heading, and the last 30 commits.
+  - Drafts can be up to 12 KB (was 3 KB), in a fixed shape: what the project is and its phase, the gates a change must pass, conventions and what not to touch, which document to read for each area, and the layout. Drafts point to where status is kept instead of quoting versions or work in progress, which go stale. Lessons from reviews are kept.
+  - Questions the drafter couldn't answer are shown beside the draft and never saved, so workers don't read them as open tasks. Answer one by editing the briefing.
+  - Questions to workers, cross-reviews included, get up to 6 KB of the briefing (was 4 KB), chosen by section when it's longer: lessons from reviews, then conventions and what not to touch, then the definition of done, then the project summary. Before, they got the first 4 KB, so a long briefing lost its lessons. Agent tasks still get the whole briefing.
+  - Your saved Claude Code notes for the project (such as your rulings) can be included. Setup asks first, names the provider that will receive them, and leaves them out by default. The notes index comes first, then rulings and decisions, up to 32 KB.
+
 ## 1.34.0 — 2026-12-11
 
 - Large changes are reviewed in up to eight parts, two at a time, then combined into one verdict. Results name each reviewer and any files left unreviewed. Tasks and plans keep their usual review and fix behavior.
