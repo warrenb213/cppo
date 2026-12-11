@@ -1,13 +1,14 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import type { ReviewRound } from './reviewFix';
 
 export interface TaskRecord {
   v: 1; kind: 'task'; id: string; at: number; worker: string; provider: string; model: string;
   role?: string; effort?: string; runner: string; team: boolean;
   status: 'done' | 'failed' | 'cancelled'; ms: number; inTok?: number; outTok?: number;
   files: number; lineReason?: string; handedOff: boolean; quota: boolean;
-  checks?: { passed: boolean; round: number; error?: string };
-  review?: { verdict?: string; error?: string; reviewer?: string };
+  checks?: { passed: boolean; round: number; error?: string; afterReview?: boolean };
+  review?: { verdict?: string; error?: string; reviewer?: string; round?: number; fixRounds?: number; lowOnly?: boolean };
 }
 export interface AppliedRecord { v: 1; kind: 'applied'; id: string; at: number }
 export interface ConsultRecord {
@@ -20,8 +21,9 @@ export type HistoryRecord = TaskRecord | AppliedRecord | ConsultRecord;
 export function taskRecord(t: {
   id: string; worker: string; provider?: string; model?: string; role?: string; effort?: string; runner?: string;
   team?: boolean; status: string; started: number; launched?: number | null; ended?: number; inTok?: number; outTok?: number;
-  files?: string[]; lineReason?: string; handedOffTo?: string; quota?: unknown;
+  files?: string[]; lineReason?: string; handedOffTo?: string; quota?: unknown; afterReview?: boolean;
   checks?: TaskRecord['checks']; review?: TaskRecord['review'];
+  reviewRounds?: ReviewRound[];
 }): TaskRecord | undefined {
   if (!['done', 'failed', 'cancelled'].includes(t.status)) return undefined;
   return {
@@ -32,8 +34,13 @@ export function taskRecord(t: {
     status: t.status as TaskRecord['status'], ms: t.launched === null ? 0 : Math.max(0, (t.ended ?? t.launched ?? t.started) - (t.launched ?? t.started)),
     inTok: t.inTok, outTok: t.outTok, files: t.files?.length ?? 0, lineReason: t.lineReason,
     handedOff: Boolean(t.handedOffTo), quota: Boolean(t.quota),
-    checks: t.checks && { passed: t.checks.passed, round: t.checks.round, error: t.checks.error },
-    review: t.review && { verdict: t.review.verdict, error: t.review.error, reviewer: t.review.reviewer },
+    checks: t.checks && { passed: t.checks.passed, round: t.checks.round, error: t.checks.error,
+      afterReview: t.afterReview || t.lineReason === 'review' || undefined },
+    review: t.review && { verdict: t.review.verdict, error: t.review.error, reviewer: t.review.reviewer,
+      round: t.reviewRounds?.length || undefined,
+      fixRounds: t.reviewRounds?.filter((r) => r.fix).length || undefined,
+      lowOnly: t.reviewRounds?.length ? t.reviewRounds[t.reviewRounds.length - 1].low > 0 &&
+        t.reviewRounds[t.reviewRounds.length - 1].high + t.reviewRounds[t.reviewRounds.length - 1].medium === 0 : undefined },
   };
 }
 
@@ -130,7 +137,7 @@ export class WorkerHistory {
 
 export interface Rate { n: number; total: number; value?: number }
 export interface Scorecard {
-  worker: string; role?: string; tasks: number; done: Rate; applied: Rate; checksFirst: Rate; checksEventual: Rate; reviewClean: Rate;
+  worker: string; role?: string; tasks: number; done: Rate; applied: Rate; checksFirst: Rate; checksEventual: Rate; reviewClean: Rate; reviewAfterFixes: Rate;
   medianMinutes?: number; medianTokens?: number; quotaHits: number; handoffs: number; lastUsed: number;
   consults: { count: number; errors: Rate; medianSeconds?: number };
 }
@@ -162,15 +169,19 @@ export function scorecards(records: HistoryRecord[], { days = 30, now = Date.now
     const done = ts.filter((t) => t.status === 'done');
     const files = done.filter((t) => t.files > 0);
     const checked = ts.filter((t) => t.checks && !t.checks.error);
-    const first = checked.filter((t) => t.checks!.round === 0);
+    // Review fixes reset the check budget, but don't add a first-try sample.
+    const first = checked.filter((t) => t.checks!.round === 0 && t.lineReason !== 'review' && !t.checks!.afterReview);
     const eventual = checked.filter((t) => !t.handedOff);
     const reviewed = ts.filter((t) => !t.review?.error && ['clean', 'issues'].includes(t.review?.verdict ?? ''));
+    const reviewedFirst = reviewed.filter((t) => (t.review!.round ?? 1) === 1);
+    const reviewedAfterFixes = reviewed.filter((t) => !t.handedOff && (t.review!.fixRounds ?? 0) > 0);
     return {
       worker, role, tasks: ts.length, done: rate(done.length, ts.filter((t) => t.status !== 'cancelled').length),
       applied: rate(files.filter((t) => applied.has(t.id)).length, files.length),
       checksFirst: rate(first.filter((t) => t.checks!.passed).length, first.length),
       checksEventual: rate(eventual.filter((t) => t.checks!.passed).length, eventual.length),
-      reviewClean: rate(reviewed.filter((t) => t.review!.verdict === 'clean').length, reviewed.length),
+      reviewClean: rate(reviewedFirst.filter((t) => t.review!.verdict === 'clean').length, reviewedFirst.length),
+      reviewAfterFixes: rate(reviewedAfterFixes.filter((t) => t.review!.verdict === 'clean' || t.review!.lowOnly).length, reviewedAfterFixes.length),
       medianMinutes: median(ts.filter((t) => t.ms > 0).map((t) => t.ms / 60_000)),
       medianTokens: median(ts.filter((t) => t.inTok !== undefined || t.outTok !== undefined).map((t) => (t.inTok ?? 0) + (t.outTok ?? 0))),
       quotaHits: ts.filter((t) => t.quota).length, handoffs: ts.filter((t) => t.handedOff).length,
@@ -187,7 +198,7 @@ export function formatScorecard(s?: Scorecard): string {
   if (!s) return 'No history in 30 days';
   const parts: string[] = [];
   if (s.tasks) parts.push(s.tasks < 5 ? `(${s.tasks} tasks)` : `${s.tasks} tasks`);
-  for (const [label, r] of [['done', s.done], ['applied', s.applied], ['checks first try', s.checksFirst], ['checks eventual', s.checksEventual], ['review clean', s.reviewClean]] as const) {
+  for (const [label, r] of [['done', s.done], ['applied', s.applied], ['checks first try', s.checksFirst], ['checks eventual', s.checksEventual], ['review clean', s.reviewClean], ['clean after fixes', s.reviewAfterFixes]] as const) {
     if (r.total && s.tasks >= 5) parts.push(`${label} ${formatRate(r)}`);
   }
   if (s.medianMinutes !== undefined) parts.push(`${Math.round(s.medianMinutes)} min`);

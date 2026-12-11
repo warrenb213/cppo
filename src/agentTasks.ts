@@ -20,6 +20,7 @@ import { BriefingSummary, briefingSummary, clipBriefing } from './briefing';
 import { projectBriefing, workspaceRepoRoot } from './projectRepo';
 import { planSteps, PlanStep } from './taskPlans';
 import { git, IDENTITY, retainCommit, deleteRefs, mergeTree, mergeCommits, treeCommit, conflictMarkers, requireMergeTree } from './taskGit';
+import { findingCounts, findingsAnswer, needsReviewFix, previousReviews, reviewFixPrompt, reviewHistory, type PreviousReviewRound, type ReviewMode, type ReviewRound, type TaskReview } from './reviewFix';
 
 /**
  * Agent tasks: a worker that does real work, not just answers.
@@ -84,6 +85,8 @@ export interface QuotaHooks {
 
 export interface ReviewRequest {
   worker: string;
+  /** Every worker that contributed to the change, including continuations. */
+  authors?: string[];
   task: string;
   /** What the lead gave the worker besides the task (requirements, code to use). */
   context?: string;
@@ -92,26 +95,13 @@ export interface ReviewRequest {
   stat: string;
   diff: string;
   taskId: string;
+  previousRounds?: PreviousReviewRound[];
 }
 
 export type ReviewResponse = {
   reviewer: string; provider?: string; sameProvider: boolean;
   verdict: 'clean' | 'issues' | 'unclear'; text: string; ms: number; notes: string[];
 } | { error: string; notes: string[] };
-
-type ReviewMode = 'off' | 'on' | 'hold';
-interface TaskReview {
-  mode: Exclude<ReviewMode, 'off'>;
-  reviewer?: string;
-  provider?: string;
-  sameProvider?: boolean;
-  verdict?: 'clean' | 'issues' | 'unclear';
-  text?: string;
-  error?: string;
-  notes?: string[];
-  ms: number;
-  at: number;
-}
 
 const REVIEW_HOLD = 'Hold: apply_task_changes will refuse until you pass accept_review: true after weighing these findings.';
 
@@ -141,7 +131,7 @@ function continueOnQuota(): boolean {
 }
 
 type Status = 'queued' | 'running' | 'done' | 'failed' | 'cancelled';
-type LineReason = 'quota' | 'checks' | 'resolve' | 'integration';
+type LineReason = 'quota' | 'checks' | 'review' | 'resolve' | 'integration';
 interface CheckConfig { command: string; rounds: number; minutes: number }
 export class TaskStartValidationError extends Error {}
 
@@ -161,7 +151,7 @@ export interface StartOptions {
   checks?: boolean; checkConfig?: CheckConfig; review?: boolean;
   waitUntil?: number; waitReason?: string; routeWorker?: string;
   id?: string; repo?: string; base?: string; overlay?: string; resolves?: string[]; conflictNote?: string; conflictedFiles?: string[]; snapshotNote?: string;
-  planId?: string; planKey?: string; planKind?: 'step' | 'integration' | 'checks';
+  planId?: string; planKey?: string; planKind?: 'step' | 'integration' | 'checks' | 'review';
 }
 
 interface Plan {
@@ -169,7 +159,9 @@ interface Plan {
   base: string; result?: string; started: number; ended?: number; snapshotNote?: string;
   status: 'running' | 'integrating' | 'checking' | 'reviewing' | 'done' | 'failed' | 'cancelled';
   reviewEnabled: boolean; review?: TaskReview; checks?: CheckResult; checkConfig: CheckConfig;
-  workTask?: string; workKind?: 'integration' | 'checks'; fixRound: number;
+  workTask?: string; workKind?: 'integration' | 'checks' | 'review'; fixRound: number;
+  reviewRounds?: ReviewRound[];
+  reviewWorker?: string;
   notes: string[]; error?: string; applied?: boolean; taskIds: string[];
   supervisor?: number; checkPid?: number; integrationTasks?: string[]; conflictedFiles?: string[];
 }
@@ -199,7 +191,7 @@ interface Task {
   resolves?: string[];
   planId?: string;
   planKey?: string;
-  planKind?: 'step' | 'integration' | 'checks';
+  planKind?: 'step' | 'integration' | 'checks' | 'review';
   overlay?: string;
   conflictNote?: string;
   conflictedFiles?: string[];
@@ -236,8 +228,12 @@ interface Task {
   phase?: 'checking' | 'reviewing';
   checks?: CheckResult;
   review?: TaskReview;
-  /** Persist the gap between recording a failed check and linking its fix successor. */
+  reviewRounds?: ReviewRound[];
+  /** Created by a review fix round (or a quota continuation of one): its checks are not a first try. */
+  afterReview?: boolean;
+  /** Persist the gap between recording findings or failed checks and linking a fix. */
   checkFixPending?: boolean;
+  fixReason?: 'checks' | 'review';
   tried?: string[];
   handoffNote?: string;
   costUsd?: number;
@@ -1140,7 +1136,7 @@ export class AgentTasks implements vscode.Disposable {
       runnerError: t.runnerError, quota: t.quota, handedOffTo: t.handedOffTo, handedOffFrom: t.handedOffFrom,
       tried: t.tried, handoffNote: t.handoffNote, lineReason: t.lineReason,
       skipChecks: t.skipChecks, checkConfig: t.checkConfig, phase: t.phase, checks: t.checks, checkFixPending: t.checkFixPending,
-      skipReview: t.skipReview, review: t.review,
+      skipReview: t.skipReview, review: t.review, reviewRounds: t.reviewRounds, afterReview: t.afterReview, fixReason: t.fixReason,
       recorded: t.recorded, waitUntil: t.waitUntil, waitReason: t.waitReason, resetWaits: t.resetWaits, routeWorker: t.routeWorker,
       resetRoutePending: t.resetRoutePending, outcomePending: t.outcomePending,
       cancelling: t.cancelling, applied: t.applied, report: t.report, files: t.files, stat: t.stat,
@@ -1219,7 +1215,7 @@ export class AgentTasks implements vscode.Disposable {
         resolves: Array.isArray(j.resolves) ? j.resolves.filter((x): x is string => typeof x === 'string') : undefined,
         planId: typeof j.planId === 'string' ? j.planId : undefined,
         planKey: typeof j.planKey === 'string' ? j.planKey : undefined,
-        planKind: j.planKind === 'step' || j.planKind === 'integration' || j.planKind === 'checks' ? j.planKind : undefined,
+        planKind: j.planKind === 'step' || j.planKind === 'integration' || j.planKind === 'checks' || j.planKind === 'review' ? j.planKind : undefined,
         overlay: typeof j.overlay === 'string' ? j.overlay : undefined,
         conflictNote: typeof j.conflictNote === 'string' ? j.conflictNote : undefined,
         conflictedFiles: Array.isArray(j.conflictedFiles) ? j.conflictedFiles.filter((x): x is string => typeof x === 'string') : undefined,
@@ -1243,13 +1239,16 @@ export class AgentTasks implements vscode.Disposable {
           typeof (j.quota as Task['quota'])?.at === 'number' ? j.quota as Task['quota'] : undefined,
         handedOffTo: typeof j.handedOffTo === 'string' ? j.handedOffTo : undefined,
         handedOffFrom: typeof j.handedOffFrom === 'string' ? j.handedOffFrom : undefined,
-        lineReason: ['checks', 'resolve', 'integration'].includes(String(j.lineReason)) ? j.lineReason as LineReason : j.handedOffFrom ? 'quota' : undefined,
+        lineReason: ['checks', 'review', 'resolve', 'integration'].includes(String(j.lineReason)) ? j.lineReason as LineReason : j.handedOffFrom ? 'quota' : undefined,
         skipChecks: j.skipChecks === true,
         skipReview: j.skipReview === true,
         checkConfig: j.checkConfig && typeof (j.checkConfig as CheckConfig).command === 'string' ? j.checkConfig as CheckConfig : undefined,
         phase: j.phase === 'checking' || j.phase === 'reviewing' ? j.phase : undefined,
         checks: j.checks && typeof (j.checks as CheckResult).command === 'string' && typeof (j.checks as CheckResult).passed === 'boolean' ? j.checks as CheckResult : undefined,
-        review: j.review && ['on', 'hold'].includes((j.review as TaskReview).mode) && typeof (j.review as TaskReview).ms === 'number' && typeof (j.review as TaskReview).at === 'number' ? j.review as TaskReview : undefined,
+        review: j.review && ['on', 'hold', 'fix'].includes((j.review as TaskReview).mode) && typeof (j.review as TaskReview).ms === 'number' && typeof (j.review as TaskReview).at === 'number' ? j.review as TaskReview : undefined,
+        reviewRounds: Array.isArray(j.reviewRounds) ? j.reviewRounds as ReviewRound[] : undefined,
+        afterReview: j.afterReview === true || undefined,
+        fixReason: j.fixReason === 'review' ? 'review' : undefined,
         checkFixPending: j.checkFixPending === true,
         handoffPending: j.checkFixPending === true,
         tried: Array.isArray(j.tried) ? j.tried.filter((x): x is string => typeof x === 'string') : undefined,
@@ -1336,6 +1335,7 @@ export class AgentTasks implements vscode.Disposable {
         t.supervisor = process.pid;
         if (t.phase === 'reviewing') void this.runReview(t, t.review?.mode ?? 'on').catch((err) => log(`agent task ${t.id}: review recovery failed — ${err}`));
         else if (t.phase === 'checking') void this.runChecks(t).catch((err) => log(`agent task ${t.id}: checks recovery failed — ${err}`));
+        else if (t.fixReason === 'review') void this.completeReview(t);
         else void this.completeChecks(t);
         continue;
       }
@@ -1701,7 +1701,7 @@ export class AgentTasks implements vscode.Disposable {
       t.phase === 'checking' ? '_Checking…_' : this.checkSummary(t),
       t.checks ? `Duration: ${Math.round(t.checks.ms / 1000)} s · fix round ${t.checks.round}` : '',
       t.checks?.tail ? details('Output (last part)', fence(t.checks.tail)) : '');
-    const reviewed = this.latest(t);
+    const reviewed = t.review ? t : this.latest(t);
     if (reviewed.phase === 'reviewing' || reviewed.review) out.push('## Cross-review',
       reviewed.phase === 'reviewing' ? '_Reviewing…_' : this.reviewReport(reviewed),
       reviewed.phase !== 'reviewing' && reviewed.review ? `Duration: ${Math.round(reviewed.review.ms / 1000)} s` : '');
@@ -2008,6 +2008,8 @@ export class AgentTasks implements vscode.Disposable {
       tried: opts.tried ?? [worker], handedOffFrom: opts.handedOffFrom, handoffNote: opts.handoffNote,
       lineReason: opts.lineReason, skipChecks: opts.checks === false, checkConfig: opts.checkConfig ?? this.checkSettings(repo),
       skipReview: opts.review === false || Boolean(opts.handedOffFrom && pred?.skipReview),
+      reviewRounds: opts.handedOffFrom ? predecessor?.reviewRounds?.map((r) => ({ ...r })) : undefined,
+      afterReview: opts.lineReason === 'review' || Boolean(opts.handedOffFrom && predecessor?.afterReview) || undefined,
     };
     const notes: string[] = [];
     const refused: string[] = [];
@@ -3048,6 +3050,7 @@ export class AgentTasks implements vscode.Disposable {
     const seen = new Set<string>();
     while (t.handedOffFrom && !seen.has(t.id)) {
       seen.add(t.id);
+      if (reason === 'checks' && t.lineReason === 'review') break;
       if ((t.lineReason ?? 'quota') === reason) count++;
       const parent = this.tasks.get(t.handedOffFrom);
       if (!parent) break;
@@ -3129,37 +3132,76 @@ export class AgentTasks implements vscode.Disposable {
     const c = t.checks;
     const rounds = t.checkConfig?.rounds ?? 2;
     // A check that couldn't run (c.error) isn't the worker's to fix: report it instead.
-    t.checkFixPending = Boolean(c && !c.passed && !c.error && c.round < rounds && !t.cancelling && !t.handedOffTo);
-    t.handoffPending = t.checkFixPending;
-    this.save(t);
-    try {
-      if (t.checkFixPending && c) {
-        const task = `${t.task}\n\nThe project's checks failed on your result: \`${c.command}\` exited ${c.exitCode ?? 'without an exit code'}${c.timedOut ? ' (timed out)' : ''}. Output (last part):\n${c.tail}\n` +
-          'Fix the cause (not the checks), keep the intended change, and report what you changed.';
-        const next = await this.start(t.worker, task, {
-          context: t.context, after: t.id, consented: true, handedOffFrom: t.id, lineReason: 'checks',
-          role: t.role, effort: t.effort, explicitEffort: t.explicitEffort, team: t.team, minutes: t.minutes, maxTurns: t.maxTurns,
-          tried: t.tried, checks: !t.skipChecks, checkConfig: t.checkConfig,
-          review: !t.skipReview,
-          handoffNote: `check fix round ${c.round + 1} of ${rounds}`,
-        });
-        const message = `Task ${t.id}: checks failed — round ${c.round + 1} of ${rounds} on ${this.tasks.get(next.id)?.worker ?? t.worker}`;
-        log(message);
-        void vscode.window.showInformationMessage(message);
-      }
-    } catch (err) {
-      t.report = `${t.report ?? ''}\n\nCheck fix could not start: ${(err as Error).message}`;
-      log(`agent task ${t.id}: check fix could not start — ${(err as Error).message}`);
-    } finally {
+    if (c && !c.passed && !c.error && c.round < rounds && !t.cancelling && !t.handedOffTo) {
+      const task = `${t.task}\n\nThe project's checks failed on your result: \`${c.command}\` exited ${c.exitCode ?? 'without an exit code'}${c.timedOut ? ' (timed out)' : ''}. Output (last part):\n${c.tail}\n` +
+        'Fix the cause (not the checks), keep the intended change, and report what you changed.';
+      await this.startFix(t, 'checks', task, c.round + 1, rounds);
+    } else {
       t.checkFixPending = false;
       t.handoffPending = false;
       if (!await this.reviewIfReady(t)) await this.settle(t);
     }
   }
 
+  /** Checks and reviews share the same durable hand-off, wait and cancellation plumbing. */
+  private async startFix(t: Task, reason: 'checks' | 'review', task: string, round: number, rounds: number): Promise<void> {
+    t.fixReason = reason;
+    t.checkFixPending = true;
+    t.handoffPending = true;
+    t.lastAction = `${reason} fix round ${round} of ${rounds}`;
+    this.save(t);
+    try {
+      if (!t.cancelling && !this.linkSuccessor(t)) {
+        const next = await this.start(t.worker, task, {
+          context: t.context, after: t.id, consented: true, handedOffFrom: t.id, lineReason: reason,
+          role: t.role, effort: t.effort, explicitEffort: t.explicitEffort, team: t.team, minutes: t.minutes, maxTurns: t.maxTurns,
+          tried: t.tried, checks: !t.skipChecks, checkConfig: t.checkConfig,
+          review: !t.skipReview,
+          handoffNote: `${reason === 'checks' ? 'check' : 'review'} fix round ${round} of ${rounds}`,
+        });
+        const message = `Task ${t.id}: ${reason === 'checks' ? 'checks failed' : 'review findings'} — round ${round} of ${rounds} on ${this.tasks.get(next.id)?.worker ?? t.worker}`;
+        log(message);
+        void vscode.window.showInformationMessage(message);
+      }
+    } catch (err) {
+      const label = reason === 'checks' ? 'Check' : 'Review';
+      t.report = `${t.report ?? ''}\n\n${label} fix could not start: ${(err as Error).message}`;
+      if (reason === 'review' && t.reviewRounds?.length && !t.handedOffTo) t.reviewRounds[t.reviewRounds.length - 1].fix = false;
+      log(`agent task ${t.id}: ${label.toLowerCase()} fix could not start — ${(err as Error).message}`);
+    } finally {
+      t.checkFixPending = false;
+      t.handoffPending = false;
+      t.fixReason = undefined;
+      if (!await this.reviewIfReady(t)) await this.settle(t);
+    }
+  }
+
   private reviewMode(repo: string): ReviewMode {
     const mode = vscode.workspace.getConfiguration('cppo', vscode.Uri.file(repo)).get<string>('agentTasks.review', 'off');
-    return mode === 'on' || mode === 'hold' ? mode : 'off';
+    return mode === 'on' || mode === 'hold' || mode === 'fix' ? mode : 'off';
+  }
+
+  private reviewFixRounds(repo: string): number {
+    const value = vscode.workspace.getConfiguration('cppo', vscode.Uri.file(repo)).get<number>('agentTasks.reviewFixRounds', 2);
+    return Number.isFinite(value) ? Math.max(1, Math.min(3, Math.round(value))) : 2;
+  }
+
+  /** Include answers from check/quota continuations of each review-fix worker. */
+  private lineReviewRounds(t: Task): ReviewRound[] {
+    const line = this.continuationLine(t);
+    return (t.reviewRounds ?? []).map((r) => {
+      if (!r.fix) return { ...r };
+      const index = line.findIndex((part) => part.reviewRounds?.length === r.round && part.review);
+      const answers: string[] = [];
+      for (const part of line.slice(index + 1)) {
+        if (part === t || part.review) {
+          if (part.report) answers.push(findingsAnswer(part.report));
+          break;
+        }
+        if (part.report) answers.push(findingsAnswer(part.report));
+      }
+      return { ...r, answer: clip(answers.join('\n\n') || r.answer || '(no worker answer)', 8 * 1024) };
+    });
   }
 
   /** Only the finished tail reviews: quota hand-offs and check fixes form one change. */
@@ -3180,7 +3222,8 @@ export class AgentTasks implements vscode.Disposable {
     t.pid = undefined;
     t.child = undefined;
     t.supervisor = process.pid;
-    t.lastAction = 'cross-review';
+    if (mode === 'fix' || t.reviewRounds?.length) t.reviewRounds = this.lineReviewRounds(t);
+    t.lastAction = t.reviewRounds?.length ? `cross-review round ${t.reviewRounds.length + 1}` : 'cross-review';
     t.review = { mode, ms: 0, at: Date.now() };
     this.save(t);
     this.render();
@@ -3194,11 +3237,12 @@ export class AgentTasks implements vscode.Disposable {
         git(t.repo, ['diff', '--no-renames', range]),
       ]);
       // A line may have reverted all of an earlier part's edits.
-      if (diff.trim() && !t.cancelling) {
+      if ((diff.trim() || t.reviewRounds?.length) && !t.cancelling) {
         const result = this.quota ? await this.quota.reviewChange({
-          worker: t.worker, task: line[0].task, context: line[0].context,
+          worker: t.worker, authors: [...new Set(line.map((part) => part.worker))], task: line[0].task, context: line[0].context,
           report: t.report,
           checks: this.checkSummary(t) || undefined, stat: stat.trim(), diff, taskId: line[0].id,
+          previousRounds: previousReviews(t.reviewRounds),
         }) : { error: 'No review worker is available.', notes: [] };
         review = { mode, ms: Date.now() - started, at: Date.now(), ...result };
       }
@@ -3211,18 +3255,42 @@ export class AgentTasks implements vscode.Disposable {
     t.phase = undefined;
     t.status = 'done';
     t.ended = Date.now();
-    await this.settle(t);
+    await this.completeReview(t);
   }
 
-  private reviewReport(t: Task): string {
+  private async completeReview(t: Task): Promise<void> {
+    if (this.linkSuccessor(t)) {
+      t.checkFixPending = false; t.handoffPending = false; t.fixReason = undefined;
+      await this.settle(t);
+      return;
+    }
+    const count = this.lineCount(t, 'review');
+    const limit = t.review?.mode === 'fix' ? this.reviewFixRounds(t.repo) : 0;
+    const fix = needsReviewFix(t.review, count, limit, Boolean(t.cancelling));
+    if (t.review && (t.review.mode === 'fix' || t.reviewRounds?.length) && (t.reviewRounds?.length ?? 0) <= count) {
+      (t.reviewRounds ??= []).push({ ...t.review, round: count + 1, ...findingCounts(t.review.text), fix });
+    }
+    const round = t.reviewRounds?.[t.reviewRounds.length - 1];
+    if (round?.round === count + 1) round.fix = fix;
+    if (fix) {
+      const original = this.continuationLine(t)[0].task;
+      await this.startFix(t, 'review', reviewFixPrompt(original, t.review!.text ?? ''), count + 1, limit);
+    } else {
+      t.checkFixPending = false; t.handoffPending = false; t.fixReason = undefined;
+      await this.settle(t);
+    }
+  }
+
+  private reviewReport(t: Pick<Task, 'review' | 'reviewRounds'>): string {
     const r = t.review;
-    if (!r) return '';
+    const history = reviewHistory(t.reviewRounds);
+    if (!r) return history;
     let text = r.error ? `Cross-review couldn't run: ${r.error}` :
       `Cross-review by ${r.reviewer} (${r.provider ?? r.reviewer?.split('/')[0] ?? 'unknown provider'}, ${r.sameProvider ? 'same provider — no other provider could review' : 'other provider'}): ` +
       (r.verdict === 'clean' ? 'clean' : `${r.verdict === 'issues' ? 'found issues' : 'unclear verdict'}:\n${clip(r.text ?? '', 6 * 1024)}`);
     if (r.notes?.length) text += `\n(${r.notes.join('; ')})`;
     if (r.mode === 'hold' && r.verdict === 'issues') text += `\n${REVIEW_HOLD}`;
-    return text;
+    return [history, text].filter(Boolean).join('\n');
   }
 
   private recordFinal(t: Task): void {
@@ -3351,7 +3419,7 @@ export class AgentTasks implements vscode.Disposable {
       }
       const header = line.slice(0, -1).map((part, i) => {
         const minutes = Math.round(((part.ended ?? Date.now()) - (part.launched ?? part.started)) / 60_000);
-        return `${part.id} on ${part.worker}: ${line[i + 1].lineReason === 'checks' ? 'checks failed' : this.quotaDescription(part)} after ${minutes} min${part.quota?.until ? ` (resets ${resetTime(part.quota.until)})` : ''} → ${line[i + 1].id} on ${line[i + 1].worker}`;
+        return `${part.id} on ${part.worker}: ${line[i + 1].lineReason === 'checks' ? 'checks failed' : line[i + 1].lineReason === 'review' ? 'review findings' : this.quotaDescription(part)} after ${minutes} min${part.quota?.until ? ` (resets ${resetTime(part.quota.until)})` : ''} → ${line[i + 1].id} on ${line[i + 1].worker}`;
       }).join('\n');
       return {
         text: `Task ${id}: ${current.status} — continuation line.\n${header}\n\n` + line.map((part) => this.taskResult(part, id, true).text).join('\n\n') +
@@ -3818,17 +3886,35 @@ export class AgentTasks implements vscode.Disposable {
     if (p.status === 'cancelled') this.cancel(step.taskId);
   }
 
-  private async startPlanWork(p: Plan, kind: 'integration' | 'checks', task: string, base: string, worker?: string): Promise<void> {
+  private async startPlanWork(p: Plan, kind: 'integration' | 'checks' | 'review', task: string, base: string, worker?: string): Promise<void> {
     if (!p.workTask) {
       p.workTask = this.newTaskId(); p.workKind = kind;
       (p.integrationTasks ??= []).push(p.workTask);
       p.taskIds.push(p.workTask); this.savePlan(p);
     }
-    await this.startRepair(task, worker, { id: p.workTask, repo: p.repo, base,
-      planId: p.id, planKind: kind, role: kind === 'checks' ? 'test-and-fix' : 'implement',
-      conflictedFiles: p.conflictedFiles,
-      lineReason: kind === 'checks' ? 'checks' : 'integration', checks: false, review: false, context: p.context ? clip(p.context, 24_000) : undefined });
+    try {
+      await this.startRepair(task, worker, { id: p.workTask, repo: p.repo, base,
+        planId: p.id, planKind: kind, role: kind === 'checks' ? 'test-and-fix' : 'implement',
+        conflictedFiles: p.conflictedFiles,
+        lineReason: kind, checks: false, review: false, context: p.context ? clip(p.context, 24_000) : undefined });
+    } catch (err) {
+      if (kind !== 'review') throw err;
+      const never = p.workTask && !this.tasks.has(p.workTask) ? p.workTask : undefined;
+      if (never) { p.taskIds = p.taskIds.filter((x) => x !== never); p.integrationTasks = (p.integrationTasks ?? []).filter((x) => x !== never); }
+      if (!this.planCancelled(p) && !this.disposed) this.finishPlanReviewFix(p, 'start', (err as Error).message);
+      return;
+    }
     if (p.status === 'cancelled') this.cancel(p.workTask);
+  }
+
+  private finishPlanReviewFix(p: Plan, action: 'start' | 'finish', reason: string): void {
+    const round = p.reviewRounds?.[p.reviewRounds.length - 1];
+    if (round) round.fix = false;
+    // The checked result and its review remain valid when an optional fix fails.
+    p.notes.push(`review fix could not ${action}: ${reason}`);
+    p.workTask = undefined; p.workKind = undefined;
+    p.status = 'done'; p.ended = Date.now();
+    this.savePlan(p);
   }
 
   private async drivePlan(p: Plan, initialStart = false): Promise<void> {
@@ -3897,19 +3983,34 @@ export class AgentTasks implements vscode.Disposable {
       if (!t) {
         // Recovery after reserving the id: recreate the same work from the persisted result.
         if (p.workKind === 'checks') await this.startPlanWork(p, 'checks', this.planFixPrompt(p), p.result!, last?.worker);
+        else if (p.workKind === 'review') await this.startPlanWork(p, 'review', this.planReviewFixPrompt(p), p.result!, last?.worker);
         else await this.startPlanWork(p, 'integration', this.planIntegrationPrompt(p), p.result!);
         return;
       }
       if (this.taskBusy(t)) return;
-      if (t.result) {
-        const unresolved = await conflictMarkers(p.repo, t.result, p.conflictedFiles ?? []);
-        if (unresolved.length) throw new Error(`Unresolved conflict markers in plan ${p.id}: ${unresolved.join(', ')}.`);
+      try {
+        if (t.result) {
+          const unresolved = await conflictMarkers(p.repo, t.result, p.conflictedFiles ?? []);
+          if (unresolved.length) throw new Error(`Unresolved conflict markers in plan ${p.id}: ${unresolved.join(', ')}.`);
+        }
+        if (!t.result || t.status !== 'done') throw new Error(`Plan ${p.workKind} task ${t.id} ${t.status}: ${t.error ?? 'did not finish'}`);
+      } catch (err) {
+        if (p.workKind !== 'review') throw err;
+        if (this.planCancelled(p) || this.disposed) return;
+        this.finishPlanReviewFix(p, 'finish', (err as Error).message);
+        return;
       }
-      if (!t.result || t.status !== 'done') throw new Error(`Plan ${p.workKind} task ${t.id} ${t.status}: ${t.error ?? 'did not finish'}`);
       p.result = t.result;
       await retainCommit(p.repo, `refs/cppo/plans/${p.id}/result`, p.result);
       if (this.planCancelled(p) || this.disposed) return;
-      p.notes.push(`${p.workKind === 'checks' ? 'Check fix' : 'Integration'} by ${t.worker}: ${t.id}. ${clip(t.report ?? '', 1500)}`);
+      p.notes.push(`${p.workKind === 'checks' ? 'Check fix' : p.workKind === 'review' ? 'Review fix' : 'Integration'} by ${t.worker}: ${t.id}. ${clip(t.report ?? '', 1500)}`);
+      if (p.workKind === 'review') {
+        const round = p.reviewRounds?.[p.reviewRounds.length - 1];
+        if (round) round.answer = clip(this.continuationLine(t).map((part) => findingsAnswer(part.report)).filter(Boolean).join('\n\n'), 8 * 1024);
+        p.review = undefined;
+        p.fixRound = 0;
+      }
+      if (this.reviewMode(p.repo) === 'fix' || p.reviewRounds?.length) p.reviewWorker = t.worker;
       p.workTask = undefined; p.workKind = undefined; p.checks = undefined; p.status = 'checking';
       this.savePlan(p);
     }
@@ -3964,19 +4065,29 @@ export class AgentTasks implements vscode.Disposable {
         git(p.repo, ['diff', '--stat', p.base, p.result]), git(p.repo, ['diff', p.base, p.result]),
       ]);
       if (this.planCancelled(p) || this.disposed) return;
-      if (diff.trim()) {
+      if (diff.trim() || p.reviewRounds?.length) {
         const started = Date.now();
         try {
-          const review = this.quota ? await this.quota.reviewChange({ worker: last.worker, task: p.title + '\n\n' + p.steps.map((step) => `${step.key}: ${step.task}`).join('\n'),
+          const review = this.quota ? await this.quota.reviewChange({ worker: mode === 'fix' || p.reviewRounds?.length ? p.reviewWorker ?? last.worker : last.worker, task: p.title + '\n\n' + p.steps.map((step) => `${step.key}: ${step.task}`).join('\n'),
+            authors: [...new Set([...this.currentPlanTasks(p), ...[...p.taskIds, ...(p.integrationTasks ?? [])].map((id) => this.tasks.get(id)).filter((x): x is Task => !!x).flatMap((x) => this.continuationLine(x))].map((part) => part.worker))],
             context: p.context, report: tasks.map((t) => `${t.id}: ${clip(t.report ?? '', 1500)}`).join('\n'),
             checks: p.checks ? `${p.checks.command}: ${p.checks.passed ? 'passed' : 'failed'}` : undefined,
-            stat, diff, taskId: p.id }) : { error: 'No review worker is available.', notes: [] };
+            stat, diff, taskId: p.id, previousRounds: previousReviews(p.reviewRounds) }) : { error: 'No review worker is available.', notes: [] };
           if (this.planCancelled(p) || this.disposed) return;
           p.review = { mode, ms: Date.now() - started, at: Date.now(), ...review };
         } catch (err) { p.review = { mode, ms: Date.now() - started, at: Date.now(), error: (err as Error).message }; }
+        if (mode === 'fix' || p.reviewRounds?.length) (p.reviewRounds ??= []).push({ ...p.review!, round: (p.reviewRounds?.length ?? 0) + 1, ...findingCounts(p.review?.text) });
+        this.savePlan(p);
       }
     }
     if (this.planCancelled(p) || this.disposed) return;
+    const rounds = p.reviewRounds?.filter((r) => r.fix).length ?? 0;
+    if (p.review?.mode === 'fix' && needsReviewFix(p.review, rounds, this.reviewFixRounds(p.repo))) {
+      p.reviewRounds![p.reviewRounds!.length - 1].fix = true;
+      p.status = 'reviewing';
+      await this.startPlanWork(p, 'review', this.planReviewFixPrompt(p), p.result, last?.worker);
+      return;
+    }
     p.status = 'done'; p.ended = Date.now(); this.savePlan(p);
   }
 
@@ -3995,6 +4106,11 @@ export class AgentTasks implements vscode.Disposable {
     return `Your starting files ARE the combined plan result.\nFix the cause of the failed combined checks for plan ${p.id}: ${p.title}. Keep every step’s intended change. Build/verify as usual.\n` +
       p.steps.map((step) => `${step.key}: ${clip(step.task, 2000)}`).join('\n') +
       `\n\nChecks: ${p.checks?.command}\n${p.checks?.tail ?? ''}`;
+  }
+
+  private planReviewFixPrompt(p: Plan): string {
+    return reviewFixPrompt(`Your starting files ARE the combined plan result. Keep every step's intended change.\nPlan ${p.id}: ${p.title}\n\n` +
+      p.steps.map((step) => `${step.key}: ${clip(step.task, 4000)}`).join('\n'), p.review?.text ?? '');
   }
 
   async retryPlanStep(id: string, key: string, changes: { task?: string; role?: string; worker?: string }): Promise<{ text: string; isError?: boolean }> {
@@ -4020,6 +4136,8 @@ export class AgentTasks implements vscode.Disposable {
     for (const s of p.steps) if (reset.has(s.key)) { s.taskId = undefined; s.error = undefined; }
     p.status = 'running'; p.result = undefined; p.checks = undefined; p.review = undefined; p.workTask = undefined; p.workKind = undefined;
     p.integrationTasks = []; p.conflictedFiles = undefined; p.fixRound = 0; p.ended = undefined; p.error = undefined; p.supervisor = undefined;
+    p.reviewRounds = undefined;
+    p.reviewWorker = undefined;
     p.notes.push(`Retrying ${key} and its dependents.`); this.savePlan(p);
     await this.advancePlan(p);
     return { text: `Started plan ${id} again: ${p.status} — retrying ${key} and its dependents. Call wait_plan.` };
@@ -4056,7 +4174,7 @@ export class AgentTasks implements vscode.Disposable {
       const t = step.taskId && this.tasks.get(step.taskId);
       return `${step.key} — ${t ? t.worker : step.role ?? step.worker}:\n${clip(t ? t.report ?? '(none)' : '(not started)', 1500)}`;
     }).join('\n\n') : '';
-    const review = p.review ? this.reviewReport({ review: p.review } as Task) : '';
+    const review = this.reviewReport({ review: p.review, reviewRounds: p.reviewRounds });
     return { text: `Plan ${id}: ${p.status}${p.applied ? ' (applied)' : ''} — ${p.title}${p.error ? '\n' + p.error : ''}\n${rows.join('\n')}` +
       (reports ? `\n\n${reports}` : '') + (p.notes.length ? `\n\nIntegration: ${p.notes.join('\n')}` : '') +
       (p.checks ? `\n\nChecks ${p.checks.passed ? 'passed' : 'failed'}: ${p.checks.command} (round ${p.checks.round})${p.checks.passed ? '' : '\n' + p.checks.tail}` : '') +
@@ -4073,7 +4191,9 @@ export class AgentTasks implements vscode.Disposable {
       }), '## Integration', p.notes.join('\n\n'),
       ...this.planTasks(p).filter((t) => t.planKind !== 'step').map((t) => `Task ${t.id} · ${t.worker} · ${t.planKind} · ${t.status}`),
       '## Checks', p.checks ? `${p.checks.command}: ${p.checks.passed ? 'passed' : 'failed'}\n\n${fence(p.checks.tail)}` : p.status === 'checking' ? 'Checking…' : 'No checks yet.',
-      '## Cross-review', p.review ? this.reviewReport({ review: p.review } as Task) : p.status === 'reviewing' ? 'Reviewing…' : 'No review yet.',
+      '## Cross-review', ...((p.reviewRounds?.length ?? 0) > 0
+        ? [reviewHistory(p.reviewRounds), ...p.reviewRounds!.map((r) => `### Round ${r.round}\n\n${this.reviewReport({ review: r })}${r.answer ? `\n\nWorker's answer:\n${r.answer}` : ''}`)]
+        : [p.review ? this.reviewReport({ review: p.review }) : p.status === 'reviewing' ? 'Reviewing…' : 'No review yet.']),
     ].filter(Boolean).join('\n\n') + '\n';
   }
 

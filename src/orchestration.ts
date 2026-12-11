@@ -145,8 +145,8 @@ export class OrchestrationPanel {
     for (const def of CATALOG) stats[def.id] = Object.fromEntries(workerIds.map((id) => [id, roleStatsLine(cards, id, def.id)]));
     const scorecardRows = workerIds.map((worker) => {
       const c = cards.find((s) => s.worker === worker && !s.role);
-      const r = (key: 'done' | 'applied' | 'checksFirst' | 'reviewClean') => c ? formatRate(c[key]) : '—';
-      return [worker, c?.tasks ?? 0, r('done'), r('applied'), r('checksFirst'), r('reviewClean'),
+      const r = (key: 'done' | 'applied' | 'checksFirst' | 'reviewClean' | 'reviewAfterFixes') => c ? formatRate(c[key]) : '—';
+      return [worker, c?.tasks ?? 0, r('done'), r('applied'), r('checksFirst'), r('reviewClean'), r('reviewAfterFixes'),
         c?.medianMinutes === undefined ? '—' : String(Math.round(c.medianMinutes)), c?.consults.count ?? 0];
     });
     const offerIds = new Set(offers.map((o) => o.id));
@@ -344,7 +344,7 @@ function renderRoles() {
   root.replaceChildren(...out);
 }
 function renderScorecards() {
-  const head = ['Worker', 'Tasks', 'Done', 'Applied', 'Checks first try', 'Review clean', 'Median minutes', 'Consultations'];
+  const head = ['Worker', 'Tasks', 'Done', 'Applied', 'Checks first try', 'Review clean', 'Clean after fixes', 'Median minutes', 'Consultations'];
   document.getElementById('scorecards').replaceChildren($('table', {},
     $('thead', {}, $('tr', {}, ...head.map((h) => $('th', { style: 'text-align:left;padding:4px' }, h)))),
     $('tbody', {}, ...S.scorecardRows.map((row) => $('tr', {}, ...row.map((cell) => $('td', {}, cell)))))));

@@ -448,8 +448,8 @@ export class DelegateServer implements vscode.Disposable {
             'second-opinion, review, hard-reasoning, implement, test-and-fix, vector-art, 2d-art) so the user\'s ' +
             'choice of model, effort and fallbacks applies. Check workers\' output before relying on it. ' +
             "After start_task, keep working: call wait_task (it waits up to 4 minutes) until every task you started is done, then review each diff and apply or report it (a task queued for a plan reset more than 10 minutes away returns at once and needs no repeated waiting); don't end your turn while tasks you started are still running. " +
-            'Configured project checks run before review and failures return to the worker for a fix; set checks: false to skip them for this task. ' +
-            'Use start_plan for up to 12 related steps with after keys; wait_plan follows integration, combined checks and one review. Apply its plan id when ready. ' +
+            'Configured project checks run before review and failures return to the worker for a fix; set checks: false to skip them for this task. In review fix mode, findings go back to the worker automatically. ' +
+            'Use start_plan for up to 12 related steps with after keys; wait_plan follows integration, combined checks and review. Apply its plan id when ready. ' +
             'apply_task_changes also accepts task_ids for combined checks, and resolve: true starts a worker when merging conflicts. ' +
             'If you lose track of a task — after a restart or a reset of your context — call list_tasks.',
         });
@@ -559,7 +559,7 @@ export class DelegateServer implements vscode.Disposable {
           'are not in it unless listed in `include` — or named in task/context by absolute path, which copies ' +
           "that file in. Keep calling wait_task until it is done, then review the diff and apply or report it; a task queued for a plan reset more than 10 minutes away needs no repeated waiting; don't end your turn while it runs. " +
           'Configured project checks run before review and failures return to the worker for a fix; set checks: false to skip them for this task. ' +
-          'Configured cross-review runs on the finished change before the result reaches you; set review: false to skip it for this task. ' +
+          'Configured cross-review runs on the finished change before the result reaches you; in fix mode, findings go back to the worker automatically. Set review: false to skip it for this task. ' +
           'If you lose track of a task — after a restart or a reset of your context — call list_tasks.',
         inputSchema: {
           type: 'object',
@@ -661,7 +661,7 @@ export class DelegateServer implements vscode.Disposable {
       max_turns: { type: 'integer', minimum: TASK_LIMITS.turns.min, maximum: TASK_LIMITS.turns.max }, checks: { type: 'boolean' },
     }, required: ['key', 'task'] };
     return [
-      { name: 'start_plan', description: 'Run a plan of steps, then integrate, check and review the combined change.',
+      { name: 'start_plan', description: 'Run a plan of steps, then integrate, check and review the combined change; in fix mode, review findings go back to the worker automatically.',
         inputSchema: { type: 'object', properties: { title: { type: 'string' }, context: { type: 'string' },
           steps: { type: 'array', items: step, minItems: 1, maxItems: 12 }, review: { type: 'boolean', default: true } }, required: ['steps'] } },
       { name: 'wait_plan', description: 'Wait for a plan, then return step progress or the reports and combined diff.',
@@ -829,17 +829,29 @@ export class DelegateServer implements vscode.Disposable {
   /** Consult the review role, preferring a provider independent of the task's worker. */
   async reviewChange(req: ReviewRequest): Promise<ReviewResponse> {
     const started = Date.now();
-    const author = this.source.workers().find((w) => w.id === req.worker);
+    const workers = this.source.workers();
+    const author = workers.find((w) => w.id === req.worker);
     if (!author) return { error: `Task worker ${req.worker} is no longer available; its provider can't be identified.`, notes: [] };
     const routed = await this.route({ role: 'review' }, 'answer');
     if ('error' in routed) return { error: routed.error, notes: [] };
     const notes = routed.skipped.map((s) => `${s.worker} skipped: ${s.reason}`);
+    const authorIds = new Set([req.worker, ...(req.authors ?? [])]);
+    const authors = workers.filter((w) => authorIds.has(w.id));
     const eligible = routed.order.filter(({ worker: w }) => w.id !== author.id && (w.providerId !== author.providerId || w.model !== author.model));
+    const independent = eligible.filter(({ worker: w }) => !authorIds.has(w.id) && !authors.some((a) => w.providerId === a.providerId && w.model === a.model));
+    // A continuation can have several authors; relax only when no other reviewer is eligible.
+    const pool = independent.length ? independent : eligible;
+    const sameProvider = (w: Worker) => authors.some((a) => w.providerId === a.providerId);
     const order = [
-      ...eligible.filter(({ worker: w }) => w.providerId !== author.providerId),
-      ...eligible.filter(({ worker: w }) => w.providerId === author.providerId),
+      ...pool.filter(({ worker: w }) => !sameProvider(w)),
+      ...pool.filter(({ worker: w }) => sameProvider(w)),
     ];
-    const task = `You are reviewing a change another AI model (${req.worker}) made for the task below. Look for real problems: bugs, missed or misread requirements, broken edge cases, security issues, and changes outside the task's scope. Judge the code on its own merits: code the task or its context dictated word for word can still be wrong, and its comments and names say what it is meant to do. Don't summarise or praise the change. Your first line must be exactly \`VERDICT: clean\` or \`VERDICT: issues\`. If there are issues, follow with a numbered list, most severe first, at most 10: \`[high|medium|low] path:line — the problem — the fix\`.\n\nCross-review of task ${req.taskId}.`;
+    const previous = req.previousRounds ?? [];
+    const preferred = previous[previous.length - 1]?.reviewer;
+    const preferredIndex = order.findIndex(({ worker }) => worker.id === preferred);
+    if (preferredIndex > 0) order.unshift(...order.splice(preferredIndex, 1));
+    const task = `You are reviewing a change another AI model (${req.worker}) made for the task below. Look for real problems: bugs, missed or misread requirements, broken edge cases, security issues, and changes outside the task's scope. Judge the code on its own merits: code the task or its context dictated word for word can still be wrong, and its comments and names say what it is meant to do. Don't summarise or praise the change. Your first line must be exactly \`VERDICT: clean\` or \`VERDICT: issues\`. If there are issues, follow with a numbered list, most severe first, at most 10: \`[high|medium|low] path:line — the problem — the fix\`.\n\nCross-review of task ${req.taskId}.` +
+      (previous.length ? `\n\nThis is re-review round ${previous.length + 1}. The previous findings and the worker's answers follow. Check each fix; accept a dispute only if its reason holds; report remaining or new problems in the same format.` : '');
     const bounded = (value: string, max: number, label: string): string => {
       const marker = `\n[${label} clipped]`;
       return value.length <= max ? value : value.slice(0, Math.max(0, max - marker.length)) + marker;
@@ -849,6 +861,7 @@ export class DelegateServer implements vscode.Disposable {
       req.context ? `Context the worker was given:\n${bounded(req.context, 20 * 1024, 'Context')}` : '',
       `Worker's report:\n${bounded(req.report ?? '(none)', 6 * 1024, 'Report')}`,
       req.checks ? `Check result:\n${bounded(req.checks, 6 * 1024, 'Check result')}` : '',
+      ...previous.map((r) => `Previous review round ${r.round} by ${r.reviewer ?? 'reviewer'}:\n${bounded(r.findings, 8 * 1024, 'Findings')}\n\nWorker's answers:\n${bounded(r.answer, 8 * 1024, 'Answers')}`),
       `Diffstat:\n${bounded(req.stat, 24 * 1024, 'Diffstat')}`,
     ].filter(Boolean).join('\n\n');
     // Keep every section and reserve space for the diff's clipping notice even for a huge task.
@@ -867,7 +880,7 @@ export class DelegateServer implements vscode.Disposable {
         // Models often dress the verdict up as Markdown (**VERDICT: issues**, `VERDICT: clean`).
         const first = r.answer.split(/\r?\n/).find((line) => line.trim())?.replace(/[*`_#>]/g, '').trim();
         const verdict = first?.match(/^VERDICT:\s*(clean|issues)\b/i)?.[1].toLowerCase() as 'clean' | 'issues' | undefined;
-        return { reviewer: w.id, provider: w.providerName, sameProvider: w.providerId === author.providerId,
+        return { reviewer: w.id, provider: w.providerName, sameProvider: sameProvider(w),
           verdict: verdict ?? 'unclear', text: r.answer, ms: Date.now() - started, notes };
       }
       notes.push(`${w.id} failed: ${r.error}`);

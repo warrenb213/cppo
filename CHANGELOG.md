@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.31.0 — 2026-12-10
+
+- **Review fix loop.** Set `cppo.agentTasks.review` to `fix` to send high and medium findings back to the worker to fix or dispute, then check and review again. `reviewFixRounds` limits this to 1–3 rounds (default 2), for tasks and plans. Results and transcripts keep each round; re-reviews prefer the previous reviewer and include the worker's answers. Pending fixes survive restarts.
+- **Clean after fixes.** Worker scorecards show when review fixes finish clean or with only low findings. Review clean still measures the first review.
+
 ## 1.30.0 — 2026-12-10
 
 ### Added

@@ -1,4 +1,4 @@
 {
   "cppo.agentTasks.checks": "npm run check-types",
-  "cppo.agentTasks.review": "on"
+  "cppo.agentTasks.review": "fix"
 }

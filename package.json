@@ -2,7 +2,7 @@
   "name": "cppo",
   "displayName": "CPPO — Claude Parallel Profile Orchestration",
   "description": "Make Claude Code the lead of a multi-model team. The Claude in your chat hands focused questions and real, sandboxed coding work to the other models you use — GLM on Z.ai, GPT through OpenAI Codex, Gemini through Google AI, Claude on your own plan — routes each kind of work by rules you set once, and reviews every change before it reaches your code. Underneath: a different Claude account in each VS Code window, with one shared conversation history.",
-  "version": "1.30.0",
+  "version": "1.31.0",
   "publisher": "BeboutItSolutions",
   "icon": "images/icon.png",
   "repository": {
@@ -118,15 +118,24 @@
         },
         "cppo.agentTasks.review": {
           "type": "string",
-          "enum": ["off", "on", "hold"],
+          "enum": ["off", "on", "hold", "fix"],
           "default": "off",
           "scope": "resource",
           "enumDescriptions": [
             "Don't cross-review agent task results.",
             "A worker from another provider reviews each finished task; its findings come with the result.",
-            "Also refuse apply_task_changes when the reviewer found issues until the lead confirms with accept_review."
+            "Also refuse apply_task_changes when the reviewer found issues until the lead confirms with accept_review.",
+            "Review, then send high and medium findings back to the worker to fix or dispute, and review again."
           ],
           "markdownDescription": "Cross-review the combined change after an agent task's quota hand-offs and check fixes finish, before the lead sees it. Prefers another provider from the review role; a different model on the same provider is a last resort. The lead can skip it per task with `review: false`."
+        },
+        "cppo.agentTasks.reviewFixRounds": {
+          "type": "integer",
+          "default": 2,
+          "minimum": 1,
+          "maximum": 3,
+          "scope": "resource",
+          "markdownDescription": "Fix rounds for high or medium review findings (1–3). Used only when `cppo.agentTasks.review` is `fix`; each round runs checks and reviews again."
         },
         "cppo.agentTasks.checkRounds": {
           "type": "integer",
