@@ -5,7 +5,8 @@ import * as http from 'http';
 import * as crypto from 'crypto';
 import { spawn } from 'child_process';
 import { claudeShellArgs } from './cli';
-import { WorkerHistory, scorecards, roleStatsLine } from './workerStats';
+import { WorkerHistory, scorecards, roleStatsLine, outputTokensPerSecond } from './workerStats';
+import { capThinkingBudget, messagesRequest, MessagesCallError, type MessagesReply } from './messages';
 import { workingRoot } from './workdir';
 import { decideStop, distantReset, readTranscriptTail, sessionTasks } from './handoff';
 import { log } from './log';
@@ -118,15 +119,18 @@ const MAX_CALLS = 100;
  * Claude Code waits 60 s for an MCP call unless the server entry sets
  * `timeout`, and drops an HTTP MCP call that stays silent for 5 minutes
  * (CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT). This server answers each call in one
- * piece, so every call must finish inside that: the entry asks for just under
- * 5 minutes, and calls give up before it.
+ * piece, so MCP consultations must finish inside that: the entry asks for just
+ * under 5 minutes, and calls give up before it. Internal reviews and probes
+ * don't wait on MCP and can take longer.
  */
 export const MCP_CALL_TIMEOUT_MS = 295_000;
 const CALL_TIMEOUT_MS = 270_000;
+const MIN_FALLBACK_MS = 20_000;
+export const INTERNAL_CALL_TIMEOUT_MS = 600_000;
 
 /** Upper bound for sequential reviewer calls, before collection time. */
 export function reviewTimeoutMs(workerCount: number): number {
-  return Math.max(1, workerCount) * CALL_TIMEOUT_MS;
+  return Math.max(1, workerCount) * INTERNAL_CALL_TIMEOUT_MS;
 }
 
 const WORKER_SYSTEM =
@@ -152,8 +156,10 @@ export async function callWorker(
   context: string | undefined,
   maxTokens: number,
   effort?: Effort,
-  images: ConsultImage[] = []
-): Promise<{ text: string; inputTokens?: number; outputTokens?: number; ms: number }> {
+  images: ConsultImage[] = [],
+  timeoutMs = CALL_TIMEOUT_MS,
+  options: { tokensPerSecond?: number; idleMs?: number } = {}
+): Promise<{ text: string; inputTokens?: number; outputTokens?: number; ms: number; note?: string }> {
   if (images.length && !w.can?.vision) throw new Error(visionRefusal(w));
   const url = `${w.baseUrl.replace(/\/+$/, '')}/v1/messages`;
   const headers: Record<string, string> = { 'content-type': 'application/json', 'anthropic-version': '2023-06-01' };
@@ -161,30 +167,23 @@ export async function callWorker(
   else headers.authorization = `Bearer ${key}`;
   const content = imageContent(context ? `${task}\n\n<context>\n${context}\n</context>` : task, images);
   const started = Date.now();
-  type Reply = {
-    content?: Array<{ type?: string; text?: string }>;
-    stop_reason?: string;
-    usage?: { input_tokens?: number; output_tokens?: number };
-    error?: { message?: string };
-  };
-  const send = async (extra: Record<string, unknown>): Promise<Reply> => {
-    const res = await fetch(url, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ model: w.model, system: WORKER_SYSTEM, messages: [{ role: 'user', content }], ...extra }),
-      signal: AbortSignal.timeout(CALL_TIMEOUT_MS - (Date.now() - started)),
-    });
-    const body = (await res.json().catch(() => ({}))) as Reply;
-    if (!res.ok) throw new Error(`${w.providerName} answered HTTP ${res.status}: ${body.error?.message ?? 'no details'}`);
-    return body;
-  };
-  const textOf = (b: Reply) =>
+  const send = (extra: Record<string, unknown>) => messagesRequest(url, headers,
+    { model: w.model, system: WORKER_SYSTEM, messages: [{ role: 'user', content }], ...extra },
+    w.providerName, started, timeoutMs, options.idleMs);
+  const textOf = (b: MessagesReply) =>
     (b.content ?? []).filter((c) => c.type === 'text' && typeof c.text === 'string').map((c) => c.text).join('\n').trim();
   // Effort, on the Messages API, is the thinking budget; unset, the model's own default (GLM thinks).
-  const budget = effort ? THINKING_BUDGET[effort] : undefined;
+  const requested = effort ? THINKING_BUDGET[effort] : undefined;
+  const capped = capThinkingBudget(requested ?? THINKING_HEADROOM, maxTokens, options.tokensPerSecond, timeoutMs - (Date.now() - started));
+  const reduced = capped < (requested ?? THINKING_HEADROOM);
+  // An unset effort leaves thinking to the model, even when its output allowance shrinks.
+  const budget = requested === undefined && capped > 0 ? undefined : reduced ? capped : requested;
+  const note = reduced ? budget === 0 ? 'thinking disabled to finish within the 5-minute tool limit'
+    : requested === undefined ? `output allowance capped at ${Math.round((maxTokens + capped) / 1024)}K tokens to finish within the 5-minute tool limit`
+      : `thinking capped at ${Math.round(capped / 1024)}K tokens to finish within the 5-minute tool limit` : undefined;
   let body = await send(
     budget === undefined
-      ? { max_tokens: maxTokens + THINKING_HEADROOM }
+      ? { max_tokens: maxTokens + capped }
       : budget === 0
         ? { max_tokens: maxTokens, thinking: { type: 'disabled' } }
         : { max_tokens: maxTokens + budget, thinking: { type: 'enabled', budget_tokens: budget } }
@@ -193,11 +192,15 @@ export async function callWorker(
   let outTok = body.usage?.output_tokens ?? 0;
   if (!textOf(body) && body.stop_reason === 'max_tokens') {
     // It thought through the whole budget: ask again for a direct answer.
-    body = await send({ max_tokens: maxTokens, thinking: { type: 'disabled' } });
+    try { body = await send({ max_tokens: maxTokens, thinking: { type: 'disabled' } }); }
+    catch (err) {
+      if (err instanceof MessagesCallError) { err.inputTokens += inTok; err.outputTokens += outTok; }
+      throw err;
+    }
     inTok += body.usage?.input_tokens ?? 0;
     outTok += body.usage?.output_tokens ?? 0;
   }
-  return { text: textOf(body), inputTokens: inTok, outputTokens: outTok, ms: Date.now() - started };
+  return { text: textOf(body), inputTokens: inTok, outputTokens: outTok, ms: Date.now() - started, note };
 }
 
 /**
@@ -213,7 +216,8 @@ export function callLoginWorker(
   task: string,
   context: string | undefined,
   effort?: Effort,
-  images: ConsultImage[] = []
+  images: ConsultImage[] = [],
+  timeoutMs = CALL_TIMEOUT_MS
 ): Promise<{ text: string; inputTokens?: number; outputTokens?: number; ms: number; rateLimit?: Record<string, unknown> }> {
   if (images.length && !w.can?.vision) return Promise.reject(new Error(visionRefusal(w)));
   const content = context ? `${task}\n\n<context>\n${context}\n</context>` : task;
@@ -241,7 +245,7 @@ export function callLoginWorker(
     let usage: { input_tokens?: number; output_tokens?: number } | undefined;
     let rateLimit: Record<string, unknown> | undefined;
     let failed: string | undefined;
-    const timer = setTimeout(() => child.kill('SIGKILL'), CALL_TIMEOUT_MS);
+    const timer = setTimeout(() => child.kill('SIGKILL'), timeoutMs);
     child.on('error', (err) => { clearTimeout(timer); reject(err); });
     if (images.length) {
       child.stdin!.on('error', (err: NodeJS.ErrnoException) => {
@@ -809,6 +813,7 @@ export class DelegateServer implements vscode.Disposable {
   }
 
   private async call(name: string, args: Json, caller: 'lead' | 'agent' = 'lead', agentTaskId?: string): Promise<Json> {
+    const deadline = Date.now() + CALL_TIMEOUT_MS;
     const text = (t: string, isError = false) => ({ content: [{ type: 'text', text: t }], ...(isError && { isError: true }) });
     if (name === 'stop_check') {
       try {
@@ -915,7 +920,11 @@ export class DelegateServer implements vscode.Disposable {
         notes.push(`${w.id} skipped: ${blocked}`);
         continue;
       }
-      const r = await this.consultOnce(w, effort, task, context, maxTokens, caller, routed.role, undefined, images);
+      const remaining = deadline - Date.now();
+      if (remaining < MIN_FALLBACK_MS) {
+        return text(`Too little time remains in this consultation's 270-second limit for another worker.${notes.length ? `\n(${notes.join('; ')})` : ''}`, true);
+      }
+      const r = await this.consultOnce(w, effort, task, context, maxTokens, remaining, caller, routed.role, undefined, images, true);
       if ('answer' in r) {
         const via = routed.role ? ` · role ${routed.role}${effort ? `, effort ${effort}` : ''}` : effort ? ` · effort ${effort}` : '';
         return text(`${r.answer || '(empty answer)'}\n\n— ${w.id}${via} · ${r.meta}${notes.length ? `\n(${notes.join('; ')})` : ''}`);
@@ -981,7 +990,7 @@ export class DelegateServer implements vscode.Disposable {
         continue;
       }
       // Up to 10 findings with fixes: allow the longest answer.
-      const r = await this.consultOnce(w, effort, task, context, MAX_OUTPUT_TOKENS, 'lead', 'review', true);
+      const r = await this.consultOnce(w, effort, task, context, MAX_OUTPUT_TOKENS, INTERNAL_CALL_TIMEOUT_MS, 'lead', 'review', true);
       if ('answer' in r) {
         // Models often dress the verdict up as Markdown (**VERDICT: issues**, `VERDICT: clean`).
         const first = r.answer.split(/\r?\n/).find((line) => line.trim())?.replace(/[*`_#>]/g, '').trim();
@@ -1209,7 +1218,7 @@ export class DelegateServer implements vscode.Disposable {
       // Only the probe bypasses capability gating; it must exercise the real image runner.
       const r = await this.consultOnce({ ...w, can: { vision: true } }, 'low',
         'This image has two halves. Reply with exactly two words: the colour of the left half, then the colour of the right half (from: red, green, blue, yellow).',
-        undefined, 32, 'lead', 'image-check', undefined, [image]);
+        undefined, 32, INTERNAL_CALL_TIMEOUT_MS, 'lead', 'image-check', undefined, [image]);
       result = 'error' in r ? { worker: workerId, ...visionError(r.error) }
         : visionAnswerMatches(r.answer, left, right) ? { worker: workerId, sees: true }
         : { worker: workerId, sees: false, note: 'reply did not name both colours in order' };
@@ -1246,11 +1255,15 @@ export class DelegateServer implements vscode.Disposable {
     task: string,
     context: string | undefined,
     maxTokens: number,
+    timeoutMs: number,
     caller: 'lead' | 'agent',
     role?: string,
     review?: true,
-    images: ConsultImage[] = []
+    images: ConsultImage[] = [],
+    mcpBound = false
   ): Promise<{ answer: string; meta: string } | { error: string }> {
+    const deadline = Date.now() + timeoutMs;
+    const remaining = () => Math.max(0, deadline - Date.now());
     const visionScope = role === 'image-check' ? this.source.visionScope() : undefined;
     if (this.calls >= MAX_CALLS) return { error: `this window reached its limit of ${MAX_CALLS} worker calls; reload the window to reset it` };
     if (images.length && !w.can?.vision) return { error: visionRefusal(w) };
@@ -1263,15 +1276,15 @@ export class DelegateServer implements vscode.Disposable {
         context = prependConsultationBriefing(context, promptTask, briefing.text, MAX_CONTEXT_CHARS);
       } catch { /* No project briefing in this window. */ }
     }
-    let run: () => Promise<{ text: string; inputTokens?: number; outputTokens?: number; ms: number; rateLimit?: Record<string, unknown> }>;
+    let run: () => Promise<{ text: string; inputTokens?: number; outputTokens?: number; ms: number; rateLimit?: Record<string, unknown>; note?: string }>;
     if (w.kind === 'login') {
       const dir = this.source.loginDir();
       if (!dir) return { error: "this window's account has no directory of its own to run Claude on" };
-      run = () => callLoginWorker(w, dir, promptTask, context, effort, images);
+      run = () => callLoginWorker(w, dir, promptTask, context, effort, images, remaining());
     } else if (w.kind === 'codex') {
       const ctx = await this.source.codexContext(w.providerId);
       if (!ctx) return { error: `Codex isn't available for ${w.providerName}: no \`codex\` on this host, or no stored API key` };
-      run = () => callCodexWorker(ctx, w.model, WORKER_SYSTEM, promptTask, context, CALL_TIMEOUT_MS, clampEffort(effort, w.efforts), images);
+      run = () => callCodexWorker(ctx, w.model, WORKER_SYSTEM, promptTask, context, remaining(), clampEffort(effort, w.efforts), images);
     } else if (w.kind === 'google') {
       if (!this.source.googleModels(w.providerId).some((m) => m.id === w.model)) {
         return { error: `${w.model} is unavailable — no longer offered by Google AI — pick a current model under Workers` };
@@ -1279,12 +1292,14 @@ export class DelegateServer implements vscode.Disposable {
       const ctx = await this.source.googleContext(w.providerId);
       if (!ctx) return { error: `Google AI isn't available for ${w.providerName}: no \`agy\` on this host` };
       if (!await this.googleSignedIn(w.providerId, ctx)) return { error: 'Google AI is not signed in' };
-      run = () => callAgyWorker(ctx, w.model, WORKER_SYSTEM, promptTask, context, CALL_TIMEOUT_MS, clampEffort(effort, w.efforts), this.source.googleModels(w.providerId), images);
+      run = () => callAgyWorker(ctx, w.model, WORKER_SYSTEM, promptTask, context, remaining(), clampEffort(effort, w.efforts), this.source.googleModels(w.providerId), images);
     } else {
       const key = await this.source.keyFor(w.providerId);
       if (!key) return { error: `no key is stored for ${w.providerName}` };
-      run = () => callWorker(w, key, promptTask, context, maxTokens, effort, images);
+      const speed = mcpBound ? outputTokensPerSecond(this.history.read(), w.id) : undefined;
+      run = () => callWorker(w, key, promptTask, context, maxTokens, effort, images, remaining(), { tokensPerSecond: speed });
     }
+    if (!remaining()) return { error: 'consultation took longer than its time limit (gave up)' };
     // Runner setup can await sign-in or keys while another call exhausts this plan.
     if (role === 'image-check') {
       if (this.disposed || !this.source.workers().some((x) => x.id === w.id)) return { error: 'worker is not enabled' };
@@ -1309,7 +1324,7 @@ export class DelegateServer implements vscode.Disposable {
       }
       this.usage.count(w.id, 'call', r.inputTokens, r.outputTokens, images.length);
       log(`workers: ${w.id} answered${caller === 'agent' ? ' an agent task' : ''}${role ? ` (role ${role})` : ''} in ${r.ms} ms (${r.inputTokens ?? '?'} in / ${r.outputTokens ?? '?'} out tokens)${imageNote}`);
-      return { answer: r.text, meta: `${r.ms} ms · ${r.inputTokens ?? '?'} in / ${r.outputTokens ?? '?'} out tokens${imageNote}` };
+      return { answer: r.text, meta: `${r.ms} ms · ${r.inputTokens ?? '?'} in / ${r.outputTokens ?? '?'} out tokens${imageNote}${r.note ? ` · ${r.note}` : ''}` };
     } catch (err) {
       let message = (err as Error).message;
       if (w.kind === 'google' && /is not recognized as a known model|invalid model selection/i.test(message)) {
@@ -1324,7 +1339,12 @@ export class DelegateServer implements vscode.Disposable {
         }
       }
       consult.error = message;
-      log(`workers: ${w.id} failed${imageNote} — ${role === 'image-check' ? visionError(message).note : message}`);
+      if (err instanceof MessagesCallError) {
+        Object.assign(consult, { inTok: err.inputTokens, outTok: err.outputTokens });
+      }
+      const progress = err instanceof MessagesCallError
+        ? `${err.reason} after ${err.estimated ? 'about ' : ''}${err.outputTokens.toLocaleString('en-US')} output tokens (${Math.round(err.ms / 1000)} s)` : 'failed';
+      log(`workers: ${w.id} ${progress}${imageNote} — ${role === 'image-check' ? visionError(message).note : message}`);
       return { error: message };
     } finally {
       consult.ms ??= Date.now() - consult.at;

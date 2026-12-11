@@ -240,6 +240,8 @@ Under *Edit or Remove a Provider → Workers*, **Sees images** offers **Automati
 
 **How it's served.** A small MCP server inside the extension, on `127.0.0.1`, registered in the window's own Claude Code config (`.claude.json`) while some worker is enabled, and removed when none is or the window closes. Open sessions are told when workers change (`tools/list_changed`) and pick up the new tools without restarting. Each call reads the provider's key from VS Code's secret storage; the window's own provider is untouched.
 
+**Time limits.** Lead and agent consultations share 270 seconds across workers and fallbacks to fit the 5-minute tool limit. Internal task and plan cross-reviews and image support checks get 10 minutes per worker. Messages API streams stop after 90 seconds without an event; gateways returning plain JSON use the overall time limit. Recent worker speeds help keep consultation thinking within the tool limit.
+
 ### Orchestration: roles and fallbacks
 
 Instead of picking a model each time, the lead asks for a **role** — `delegate(role: "review")`, `start_task(role: "implement")` — and the extension decides who serves it, the same way every time, from chains you set in *CPPO: Orchestration* (also in the account's hover).

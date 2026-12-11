@@ -148,6 +148,14 @@ function median(values: number[]): number | undefined {
   return values.length ? values.length % 2 ? values[i] : (values[i - 1] + values[i]) / 2 : undefined;
 }
 
+/** The last ten substantial, successful consultations in the persisted ledger. */
+export function outputTokensPerSecond(records: HistoryRecord[], worker: string, now = Date.now()): number | undefined {
+  const samples = records.filter((r): r is ConsultRecord => r.kind === 'consult' && r.worker === worker && r.ok &&
+    r.at >= now - 30 * DAY && r.at <= now && Number.isFinite(r.ms) && r.ms! > 0 &&
+    Number.isFinite(r.outTok) && r.outTok! >= 500);
+  return median(samples.sort((a, b) => b.at - a.at).slice(0, 10).map((r) => r.outTok! * 1000 / r.ms!));
+}
+
 /** One overall card and one per recorded role. Cancelled parts don't enter done-rate denominators.
  * Eventual checks use terminal attempts: a failed check handed back for a fix isn't a final failure. */
 export function scorecards(records: HistoryRecord[], { days = 30, now = Date.now() }: { days?: number; now?: number } = {}): Scorecard[] {

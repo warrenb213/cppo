@@ -7,7 +7,7 @@ import { distantReset, type TaskView } from './handoff';
 import { workingRoot } from './workdir';
 import { WorkerHistory, taskRecord } from './workerStats';
 import { log } from './log';
-import { MCP_CALL_TIMEOUT_MS } from './delegate';
+import { INTERNAL_CALL_TIMEOUT_MS, MCP_CALL_TIMEOUT_MS } from './delegate';
 import { claudeShellArgs } from './cli';
 import { fence, details, clip } from './transcripts';
 import { AgyContext, AgyModel, AgyEvent, AgyDenied, agyAgentArgs, agyConfinedSettings, agyTranscriptPath, agyPromptArgs, agyRunEnv, agySlug, collectAgyImages, collectAgyUsage, deniedOf, describeDenied, parseAgyLine, removeAgyMcpConfig, writeAgyMcpConfig, writeAgySettings } from './agy';
@@ -1270,7 +1270,7 @@ export class AgentTasks implements vscode.Disposable {
   private legacyIdleMs(tasks: Task[], plan?: Plan): number {
     const phaseTimeout = (phase: string | undefined, config: CheckConfig | undefined) =>
       phase === 'checking' ? (config?.minutes ?? 20) * 60_000 :
-        phase === 'reviewing' ? this.quota?.reviewTimeoutMs?.() ?? MCP_CALL_TIMEOUT_MS : 0;
+        phase === 'reviewing' ? this.quota?.reviewTimeoutMs?.() ?? INTERNAL_CALL_TIMEOUT_MS : 0;
     // Quiet checks and reviewer fallbacks can outlast the ordinary collection grace.
     return 5 * 60_000 + Math.max(phaseTimeout(plan?.status, plan?.checkConfig),
       ...tasks.map((t) => phaseTimeout(t.phase, t.checkConfig)));

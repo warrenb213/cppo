@@ -29,11 +29,12 @@ export function sessionTasks(transcript: string): { started: string[]; read: Set
         const texts = typeof block.content === 'string' ? [block.content] : Array.isArray(block.content)
           ? block.content.filter((b: { type?: string; text?: unknown }) => b?.type === 'text' && typeof b.text === 'string').map((b: { text: string }) => b.text) : [];
         for (const value of texts) {
-          const text = value.trimStart();
+          // Claude Code saves oversized results to a file and keeps a preview after this header.
+          const text = value.trimStart().replace(/^<persisted-output>[\s\S]*?\nPreview \(first [^)\n]*\):[ \t]*\n/, '').trimStart();
           const start = text.match(new RegExp(`^(?:Started|Queued) (?:task|plan) (${TASK_ID})\\b`));
           if (start) started.add(start[1]);
-          const finished = text.match(new RegExp(`^(?:(?:Task|Plan) (${TASK_ID}): (?:done|failed|cancelled)\\b|Applied (?:task|plan) (${TASK_ID})\\b)`));
-          if (finished) read.add(finished[1] ?? finished[2]);
+          const finished = text.match(new RegExp(`^(?:(?:Task|Plan) (${TASK_ID}): (?:done|failed|cancelled)\\b|Applied (?:task|plan) (${TASK_ID})\\b|Cancelled (?:task |plan )?(${TASK_ID})\\b|(?:Task|Plan) (${TASK_ID}) was already applied\\b)`));
+          if (finished) read.add(finished[1] ?? finished[2] ?? finished[3] ?? finished[4]);
           if (/^(?:Applied the chain |Applied tasks |Nothing to apply: )/.test(text)) {
             for (const id of text.match(new RegExp(`\\b${TASK_ID}\\b`, 'g')) ?? []) read.add(id);
           }

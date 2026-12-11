@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.32.1 — 2026-12-10
+
+- Large cross-reviews and image checks can take up to 10 minutes. Lead and agent consultations share 270 seconds across fallbacks to fit the tool limit.
+- Messages API workers stream replies, stop stalled streams after 90 seconds, and log progress on failure. Plain JSON replies keep the full time limit, dropped streams can fall back, and recent worker speeds help keep thinking within the lead's time limit.
+- The stop check now sees task results Claude Code saved to a file because they were large, tasks the lead cancelled itself, and "already applied" replies, so it no longer asks for them again.
+
 ## 1.32.0 — 2026-12-10
 
 - **Workers can review images.** Send screenshots, renders or diagrams with `delegate`'s `images` paths and say what to judge. The new `visual-review` role prefers Gemini, then Codex, then Claude; only workers that see images are used. Up to 8 PNG, JPEG, WebP or GIF files, 5 MB each and 20 MB total. Running agents can send images from their own worktree or scratch too. Transcripts show file names and sizes; usage shows image counts.

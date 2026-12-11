@@ -395,7 +395,7 @@ export function candidates(
  * A malformed request would fail there too.
  */
 export function worthFallingBack(message: string): boolean {
-  return /\b(429|401|403|402|5\d\d)\b|rate.?limit|usage.?limit|quota|insufficient|balance|credit|1113|overloaded|unavailable|timed? ?out|timeout|ECONN|ETIMEDOUT|fetch failed|not signed in|sign in|unauthori[sz]ed|authentication|exceeded/i.test(
+  return /\b(429|401|403|402|5\d\d)\b|rate.?limit|usage.?limit|quota|insufficient|balance|credit|1113|overloaded|unavailable|timed? ?out|timeout|stalled|gave up|ECONN|ETIMEDOUT|fetch failed|not signed in|sign in|unauthori[sz]ed|authentication|exceeded/i.test(
     message
   );
 }
