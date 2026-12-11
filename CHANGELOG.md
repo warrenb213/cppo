@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.32.0 — 2026-12-10
+
+- **Workers can review images.** Send screenshots, renders or diagrams with `delegate`'s `images` paths and say what to judge. The new `visual-review` role prefers Gemini, then Codex, then Claude; only workers that see images are used. Up to 8 PNG, JPEG, WebP or GIF files, 5 MB each and 20 MB total. Running agents can send images from their own worktree or scratch too. Transcripts show file names and sizes; usage shows image counts.
+- **Check image support.** Enabled workers without catalog facts get a small image test in the background, including GLM and gateway models. Results last 30 days; temporary quota, connection and sign-in failures retry at most daily. *CPPO: Check Image Support* checks all enabled workers now. Under *Edit or Remove a Provider → Workers*, set **Sees images** to **Automatic (test)**, **Always** or **Never**. Orchestration shows whether support came from a test, catalog, override or name fallback. Checks count toward usage, not consultation error rates.
+
+### Fixed
+
+- Image support for GLM and gateway workers can be learned from a test instead of inferred only from their names. Stored image tests take precedence over name fallbacks; Codex keeps its catalog facts unless overridden.
+- Image checks load usage before checking provider limits, leave model and runner-option errors inconclusive, and discard results when a provider URL changes. Manual check summaries include any override or catalog setting that still controls image routing.
+- Tasks and plans stay up to date after reloading a window while an older extension host is still running. Progress, results and continuations are followed, stopped hosts are taken over, and cancellation goes through the host managing the task.
+- Cancelling from another window also stops queued tasks, plans and their continuations. Released tasks are taken over even if the previous extension host is still alive.
+- Reloading gives managing hosts time to collect results, finish checks and reviews, or move between plan steps, and keeps older queued tasks with that host through quota resets. Host heartbeats and phase-aware grace periods for older hosts prevent reused process ids from holding tasks and plans forever; stalled runs are recovered even with cancellation pending. Stale cancellation requests leave finished results intact.
+
 ## 1.31.0 — 2026-12-10
 
 - **Review fix loop.** Set `cppo.agentTasks.review` to `fix` to send high and medium findings back to the worker to fix or dispute, then check and review again. `reviewFixRounds` limits this to 1–3 rounds (default 2), for tasks and plans. Results and transcripts keep each round; re-reviews prefer the previous reviewer and include the worker's answers. Pending fixes survive restarts.

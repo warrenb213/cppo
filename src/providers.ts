@@ -6,6 +6,7 @@ import { AGY_INSTALL_COMMAND, AgyContext, AgyModel, agyBinary, agyHome, agyImage
 import { WindowBinding } from './binding';
 import { LOGIN_PROVIDER } from './delegate';
 import type { Worker, WorkerSource } from './delegate';
+import { modelVision, visionCheckDue, type VisionCheck, type VisionOverride, type VisionSettings, type VisionSource } from './vision';
 import { maxRunningTasks, type AgentRunSpec } from './agentTasks';
 import type { RolePolicy } from './roles';
 import { asEffort, Effort, migrateRoles, roleDef, ROLES_FORMAT, THINKING_BUDGET, workerEfforts } from './roles';
@@ -75,7 +76,7 @@ import {
  * on exactly that set.
  */
 
-export interface Provider {
+export interface Provider extends VisionSettings {
   id: string;
   name: string;
   /**
@@ -704,6 +705,7 @@ export interface ModelOffer {
   preset?: string;
   plan: boolean;
   can: { answer: boolean; agent: boolean; image: boolean; vision: boolean };
+  visionSource: VisionSource;
   /** Why a capability is missing, shown next to it. */
   limits: string[];
   enabled: boolean;
@@ -717,6 +719,7 @@ export interface ModelOffer {
 export class ProviderManager implements vscode.Disposable, WorkerSource {
   /** Fires when this window's provider, or its definition, changes. */
   readonly onDidChange = new vscode.EventEmitter<void>();
+  readonly onDidChangeVision = new vscode.EventEmitter<void>();
 
   constructor(
     private readonly context: vscode.ExtensionContext,
@@ -751,6 +754,24 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
     const email = this.email();
     if (!email) throw new Error('This window has no signed-in account — providers belong to an account.');
     const before = this.workers();
+    const previous = this.list();
+    // A picker or catalog request may have started before a background check finished.
+    list = list.map((p) => {
+      const old = previous.find((x) => x.id === p.id);
+      if (old && p.baseUrl !== old.baseUrl) {
+        const updated = { ...p };
+        delete updated.visionChecks;
+        delete updated.visionAttempts;
+        return updated;
+      }
+      const checks = { ...old?.visionChecks, ...p.visionChecks };
+      for (const [model, check] of Object.entries(old?.visionChecks ?? {})) {
+        if (check.at > (checks[model]?.at ?? 0)) checks[model] = check;
+      }
+      const attempts = { ...old?.visionAttempts, ...p.visionAttempts };
+      for (const [model, at] of Object.entries(old?.visionAttempts ?? {})) attempts[model] = Math.max(at, attempts[model] ?? 0);
+      return { ...p, ...(Object.keys(checks).length && { visionChecks: checks }), ...(Object.keys(attempts).length && { visionAttempts: attempts }) };
+    });
     // Migrate against the old workers, before the edit can remove them.
     const roles = this.rolePolicy();
     list.sort((a, b) => a.name.localeCompare(b.name));
@@ -759,6 +780,46 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
     else delete all[email];
     await this.state.update('claudeProfiles.providers', all);
     await this.pruneRoles(before, roles);
+    if (list.some((p) => {
+      const old = previous.find((x) => x.id === p.id);
+      return p.baseUrl !== old?.baseUrl || (p.workers ?? []).some((m) => !old?.workers?.includes(m)) ||
+        p.catalogAt !== old?.catalogAt || p.zaiModelsAt !== old?.zaiModelsAt || p.googleModelsAt !== old?.googleModelsAt ||
+        JSON.stringify(p.codexModels) !== JSON.stringify(old?.codexModels) || JSON.stringify(p.visionOverride) !== JSON.stringify(old?.visionOverride);
+    })) this.onDidChangeVision.fire();
+  }
+
+  visionScope(): string | undefined { return this.email(); }
+
+  private loginVision(): VisionSettings {
+    const email = this.email();
+    return { ...(email ? this.state.get<Record<string, VisionSettings>>('claudeProfiles.loginVision', {})[email] : {}), kind: 'anthropic' };
+  }
+
+  visionDue(workerId: string): boolean {
+    const w = this.workers().find((x) => x.id === workerId);
+    const p = w?.kind === 'login' ? this.loginVision() : this.list().find((p) => p.id === w?.providerId);
+    return Boolean(w && p && visionCheckDue(p, w.model));
+  }
+
+  /** Always merge with current settings; probes never change a user's override. */
+  async saveVisionCheck(workerId: string, update: { attemptedAt?: number; check?: VisionCheck }): Promise<void> {
+    const w = this.workers().find((x) => x.id === workerId);
+    if (!w) return;
+    const patch = <T extends VisionSettings>(p: T): T => ({
+      ...p,
+      ...(update.attemptedAt !== undefined && { visionAttempts: { ...p.visionAttempts, [w.model]: update.attemptedAt } }),
+      ...(update.check && { visionChecks: { ...p.visionChecks, [w.model]: update.check } }),
+    });
+    if (w.kind === 'login') {
+      const email = this.email();
+      if (!email) return;
+      const all = this.state.get<Record<string, VisionSettings>>('claudeProfiles.loginVision', {});
+      all[email] = patch(this.loginVision());
+      await this.state.update('claudeProfiles.loginVision', all);
+    } else {
+      await this.save(this.list().map((p) => p.id === w.providerId ? patch(p) : p));
+    }
+    if (update.check) this.onDidChange.fire();
   }
 
   /**
@@ -946,6 +1007,7 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
   /** WorkerSource: every model of this account's providers enabled as a worker. */
   workers(): Worker[] {
     const loginEfforts = this.loginEfforts();
+    const loginVision = this.loginVision();
     const login = this.loginWorkers().map((model) => ({
       id: `anthropic-login/${model}`,
       providerId: '__login__',
@@ -955,6 +1017,8 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
       auth: 'x-api-key' as const,
       note: `${LOGIN_WORKER_NOTES[model] ?? model} — on this account's own subscription`,
       kind: 'login' as const,
+      can: { vision: modelVision(loginVision, model).vision },
+      visionSource: modelVision(loginVision, model).visionSource,
       plan: true,
       ...(loginEfforts[model] && { effort: loginEfforts[model] }),
     }));
@@ -970,6 +1034,8 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
         auth: isNative(p) ? ('x-api-key' as const) : p.auth,
         note: notes.get(model) ?? `${model} on ${p.name}`,
         agent: (p.agentWorkers ?? []).includes(model),
+        can: { vision: modelVision(p, model).vision },
+        visionSource: modelVision(p, model).visionSource,
         ...(efforts?.[model] && { effort: efforts[model] }),
         ...(p.preset && { preset: p.preset }),
         ...(isCodex(p) && { kind: 'codex' as const, efforts: p.codexModels?.find((x) => x.id === model)?.efforts, images: p.codexImages }),
@@ -1008,8 +1074,16 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
     // Thinking levels come next, before anything is saved.
     const before = keptEfforts(this.loginEfforts(), models);
     const efforts = models.length ? await this.pickEfforts(LOGIN_PROVIDER, loginEffortPicks(models, before)) : undefined;
+    const visionOverride = models.length ? await this.pickVision(LOGIN_PROVIDER, models, this.loginVision().visionOverride) : undefined;
+    const email = this.email();
+    if (email && visionOverride) {
+      const all = this.state.get<Record<string, VisionSettings>>('claudeProfiles.loginVision', {});
+      all[email] = { ...this.loginVision(), visionOverride };
+      await this.state.update('claudeProfiles.loginVision', all);
+    }
     await this.setLoginWorkers(models);
     await this.setLoginEfforts(efforts ?? before);
+    this.onDidChangeVision.fire();
     vscode.window.showInformationMessage(models.length ? `Login workers: ${models.join(', ')}. New Claude Code sessions get them.` : 'Login workers are off.');
   }
 
@@ -1124,7 +1198,7 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
     if (!p) return;
     const picked = await this.pickWorkers(p);
     if (!picked) return;
-    await this.save(this.list().map((x) => x.id === p.id ? { ...x, workers: picked.workers, agentWorkers: picked.agentWorkers, workerEfforts: picked.workerEfforts } : x));
+    await this.save(this.list().map((x) => x.id === p.id ? { ...x, workers: picked.workers, agentWorkers: picked.agentWorkers, workerEfforts: picked.workerEfforts, visionOverride: picked.visionOverride } : x));
     this.onDidChange.fire();
   }
 
@@ -1138,11 +1212,13 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
     const out: ModelOffer[] = [];
     const login = new Set(this.loginWorkers());
     const loginEfforts = this.loginEfforts();
+    const loginVision = this.loginVision();
     for (const [model, note] of Object.entries(LOGIN_WORKER_NOTES)) {
       out.push({
         id: `anthropic-login/${model}`, providerId: '__login__', providerName: LOGIN_PROVIDER, model, note, kind: 'login', plan: true,
-        can: { answer: true, agent: false, image: false, vision: true },
-        limits: ['agent tasks: not on the login (they run Claude Code on a provider key)'],
+        can: { answer: true, agent: false, image: false, vision: modelVision(loginVision, model).vision },
+        visionSource: modelVision(loginVision, model).visionSource,
+        limits: ['agent tasks: not on the login (they run Claude Code on a provider key)', ...this.visionLimits(loginVision, model, login.has(model))],
         enabled: login.has(model), agentEnabled: false, effort: loginEfforts[model],
       });
     }
@@ -1154,24 +1230,34 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
         const cm = isCodex(p) ? p.codexModels?.find((m) => m.id === c.model) : undefined;
         const image = (isCodex(p) && p.codexImages !== false) || (isGoogle(p) && p.googleImages !== false);
         const limits: string[] = [];
+        const vision = modelVision(p, c.model);
+        limits.push(...this.visionLimits(p, c.model, on.has(c.model)));
         if (isGoogle(p)) {
           limits.push("agent tasks edit files only — Google AI's agy can't run commands safely (it lets a model retry a refused command outside its sandbox)");
           if (p.googleImages === false) limits.push('images: this account has no image generation');
-          else if (p.googleImages === undefined) limits.push('images: not checked yet');
+          else if (p.googleImages === undefined) limits.push('image generation: not checked yet');
           if (image) limits.push('images: 1024×1024 JPEG, no real transparency');
         }
         if (isCodex(p) && p.codexImages === false) limits.push('images: this account has no image generation');
-        if (isCodex(p) && p.codexImages === undefined) limits.push('images: not checked yet');
+        if (isCodex(p) && p.codexImages === undefined) limits.push('image generation: not checked yet');
         out.push({
           id: workerId(p, c.model), providerId: p.id, providerName: p.name, model: c.model, note: c.note,
           ...(isCodex(p) && { kind: 'codex' as const, efforts: cm?.efforts }), ...(isGoogle(p) && { kind: 'google' as const, efforts: p.googleModels?.find((m) => m.id === c.model)?.efforts, noShell: true, usageScope: p.googleModels?.find((m) => m.id === c.model)?.usageScope }), ...(p.preset && { preset: p.preset }), plan,
-          can: { answer: true, agent: true, image, vision: isGoogle(p) ? /gemini|claude/i.test(c.model) : isCodex(p) ? Boolean(cm?.vision) : /claude/i.test(c.model) || isNative(p) },
+          can: { answer: true, agent: true, image, vision: vision.vision },
+          visionSource: vision.visionSource,
           limits,
           enabled: on.has(c.model), agentEnabled: agentOn.has(c.model), effort: asEffort(p.workerEfforts?.[c.model]),
         });
       }
     }
     return out;
+  }
+
+  private visionLimits(p: VisionSettings, model: string, enabled: boolean): string[] {
+    const v = modelVision(p, model);
+    if (v.visionSource === 'unchecked' && enabled) return ['images: not checked yet'];
+    if (v.visionSource === 'tested' && !v.vision) return ["images: tested — doesn't see images"];
+    return [];
   }
 
   /**
@@ -1251,7 +1337,7 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
       const ctx = await this.codexContext(p.id);
       if (!ctx) continue;
       const [models, caps] = await Promise.all([codexModels(ctx), codexCapabilities(ctx)]);
-      const updated: Provider = { ...p, codexModels: models, ...(caps && { codexImages: caps.imageGeneration }) };
+      const updated: Provider = { ...(this.get(p.id) ?? p), codexModels: models, ...(caps && { codexImages: caps.imageGeneration }) };
       await this.save(this.list().map((x) => (x.id === p.id ? updated : x)));
       log(`provider ${p.name}: Codex ${caps?.imageGeneration ? 'can' : 'cannot'} generate images; ${models.filter((m) => m.vision).length} models take images`);
     }
@@ -1485,7 +1571,7 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
     try {
       const models = await fetchZaiModels(provider.baseUrl, key);
       if (models.length === 0) throw new Error('the response lists no GLM models');
-      const updated: Provider = { ...provider, zaiModels: models, zaiModelsAt: Date.now() };
+      const updated: Provider = { ...(this.get(provider.id) ?? provider), zaiModels: models, zaiModelsAt: Date.now() };
       await this.save(this.list().map((p) => (p.id === provider.id ? updated : p)));
       log(`provider ${provider.name}: ${models.length} GLM models on /v1/models (${models.map((m) => m.id).join(', ')})`);
       return updated;
@@ -1510,7 +1596,7 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
     if (!force && fresh) return provider;
     try {
       const { claude: catalog, others } = await fetchCatalog(provider.baseUrl, provider.auth, key);
-      const updated: Provider = { ...provider, catalog, otherCatalog: others, catalogAt: Date.now() };
+      const updated: Provider = { ...(this.get(provider.id) ?? provider), catalog, otherCatalog: others, catalogAt: Date.now() };
       await this.save(this.list().map((p) => (p.id === provider.id ? updated : p)));
       log(
         `provider ${provider.name}: ${catalog.length} Claude models on /v1/messages (${describeModels(updated)}), ` +
@@ -2373,8 +2459,9 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
       { location: vscode.ProgressLocation.Notification, title: `Reading ${p.name}'s models…` },
       () => Promise.all([codexModels(ctx), codexCapabilities(ctx)])
     );
-    const updated: Provider = { ...p, codexModels: models, ...(caps && { codexImages: caps.imageGeneration }) };
+    const updated: Provider = { ...(this.get(p.id) ?? p), codexModels: models, ...(caps && { codexImages: caps.imageGeneration }) };
     await this.save(this.list().map((x) => (x.id === p.id ? updated : x)));
+    this.onDidChangeVision.fire();
     log(`provider ${p.name}: Codex models ${models.map((m) => m.id).join(', ')}`);
     return updated;
   }
@@ -2712,7 +2799,29 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
     const before = keptEfforts(target.workerEfforts, models);
     const efforts = await this.pickEfforts(target.name, providerEffortPicks(target, updated.agentWorkers ?? [], before));
     updated.workerEfforts = efforts ?? before;
+    updated.visionOverride = await this.pickVision(target.name, models, target.visionOverride) ?? target.visionOverride;
     return updated;
+  }
+
+  private async pickVision(name: string, models: string[], current: Record<string, VisionOverride> = {}): Promise<Record<string, VisionOverride> | undefined> {
+    const overrides = { ...current };
+    const label = (m: string) => overrides[m] === 'yes' ? 'Always' : overrides[m] === 'no' ? 'Never' : 'Automatic (test)';
+    for (;;) {
+      const row = await vscode.window.showQuickPick([
+        { label: '$(check) Done', description: 'keep these image settings', model: undefined },
+        ...models.map((model) => ({ label: model, description: `Sees images: ${label(model)}`, model })),
+      ], { title: `${name}: Sees images`, placeHolder: 'Choose a model to change its image support.' });
+      if (!row) return undefined;
+      if (!row.model) return overrides;
+      const choice = await vscode.window.showQuickPick([
+        { label: 'Automatic (test)', detail: 'Use the model catalog or a small image test.', value: undefined },
+        { label: 'Always', detail: 'Allow image consultations regardless of the catalog or test.', value: 'yes' as const },
+        { label: 'Never', detail: 'Do not route image consultations to this model.', value: 'no' as const },
+      ], { title: `${row.model}: Sees images`, placeHolder: `Current: ${label(row.model)}` });
+      if (!choice) continue;
+      if (choice.value) overrides[row.model] = choice.value;
+      else delete overrides[row.model];
+    }
   }
 
   /**
@@ -2944,7 +3053,7 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
       case 'workers': {
         const picked = await this.pickWorkers(target);
         if (!picked) return;
-        Object.assign(updated, { workers: picked.workers, agentWorkers: picked.agentWorkers, workerEfforts: picked.workerEfforts });
+        Object.assign(updated, { workers: picked.workers, agentWorkers: picked.agentWorkers, workerEfforts: picked.workerEfforts, visionOverride: picked.visionOverride });
         break;
       }
       case 'signin':
@@ -3216,5 +3325,6 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
 
   dispose(): void {
     this.onDidChange.dispose();
+    this.onDidChangeVision.dispose();
   }
 }

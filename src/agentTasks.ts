@@ -14,7 +14,7 @@ import { AgyContext, AgyModel, AgyEvent, AgyDenied, agyAgentArgs, agyConfinedSet
 import { AGENT_DISABLED, CodexContext, CodexEvent, CodexTeamUsage, codexShellArgs, collectCodexTeamUsage, findCodexTeamRollouts } from './codex';
 import { clampEffort, Effort } from './roles';
 import { jsonLines, readMemberLog, saveMemberLog } from './memberLogs';
-import { killSession, LIMIT_SNIPPET, sessionPids } from './proc';
+import { killSession, LIMIT_SNIPPET, processStarted, sessionPids } from './proc';
 import { CheckResult, linkDependencies, runTaskChecks } from './taskChecks';
 import { BriefingSummary, briefingSummary, clipBriefing } from './briefing';
 import { projectBriefing, workspaceRepoRoot } from './projectRepo';
@@ -81,6 +81,8 @@ export interface QuotaHooks {
   routeTask(args: { role?: string; worker?: string }): Promise<{ worker?: string; effort?: Effort; role?: string; waitUntil?: number; waitReason?: string; error?: string }>;
   /** Review the finished continuation line through the review role. */
   reviewChange(req: ReviewRequest): Promise<ReviewResponse>;
+  /** Time allowed for a review, including sequential worker fallbacks. */
+  reviewTimeoutMs?(): number;
 }
 
 export interface ReviewRequest {
@@ -133,6 +135,11 @@ function continueOnQuota(): boolean {
 type Status = 'queued' | 'running' | 'done' | 'failed' | 'cancelled';
 type LineReason = 'quota' | 'checks' | 'review' | 'resolve' | 'integration';
 interface CheckConfig { command: string; rounds: number; minutes: number }
+interface Supervisor { supervisor: number; supervisorStarted?: number; legacyAlive?: boolean }
+interface HostWatch extends Supervisor {
+  json?: string; killedPid?: number; cancelAt?: number; cancelled?: boolean; hadSupervisor?: boolean;
+  stalledRun?: { since: number; stamp: string };
+}
 export class TaskStartValidationError extends Error {}
 
 interface ApplyCheckJob {
@@ -163,7 +170,7 @@ interface Plan {
   reviewRounds?: ReviewRound[];
   reviewWorker?: string;
   notes: string[]; error?: string; applied?: boolean; taskIds: string[];
-  supervisor?: number; checkPid?: number; integrationTasks?: string[]; conflictedFiles?: string[];
+  supervisor?: number; supervisorStarted?: number; checkPid?: number; integrationTasks?: string[]; conflictedFiles?: string[];
 }
 export type TaskStarter = (args: Record<string, unknown>, opts?: StartOptions) => Promise<{ id: string }>;
 
@@ -211,6 +218,7 @@ interface Task {
   pid?: number;
   /** The extension host process currently managing the run; cleared when it goes away. */
   supervisor?: number;
+  supervisorStarted?: number;
   turns: number;
   toolUses: number;
   lastAction?: string;
@@ -302,6 +310,7 @@ interface Task {
   wall?: NodeJS.Timeout;
   idle?: NodeJS.Timeout;
   quotaWatch?: NodeJS.Timeout;
+  cancelPoll?: NodeJS.Timeout;
   resetTimer?: NodeJS.Timeout;
   quotaChecking?: boolean;
   handoffPending?: boolean;
@@ -978,6 +987,17 @@ export class AgentTasks implements vscode.Disposable {
   private starter?: TaskStarter;
   private readonly planRuns = new Map<string, Promise<void>>();
   private readonly planDirty = new Set<string>();
+  private readonly watchedTasks = new Map<string, HostWatch>();
+  private readonly watchedPlans = new Map<string, HostWatch>();
+  private readonly discoveredTasks = new Map<string, { stamp: string; task?: Task }>();
+  private readonly hostStarted = processStarted(process.pid) ?? Date.now();
+  private readonly legacyIdle = new Map<string, { since: number; stamp: string }>();
+  private hostHeartbeat?: NodeJS.Timeout;
+  private lastHostPoll = Date.now();
+  private heartbeatGraceUntil = 0;
+  private watchTimer?: NodeJS.Timeout;
+  private cancelRequestTimer?: NodeJS.Timeout;
+  private watchPolling = false;
   private disposed = false;
   private restoring = true;
   private readonly recovery: Promise<void>;
@@ -1006,11 +1026,12 @@ export class AgentTasks implements vscode.Disposable {
     private readonly owner: string,
     private readonly spec: (workerId: string) => Promise<AgentRunSpec | undefined>,
     /** The workers server for runs (restricted token), when it is up. */
-    private readonly access?: () => { url: string; token: string } | undefined,
+    private readonly access?: (taskId?: string) => { url: string; token: string } | undefined,
     /** Called when a task ends: worker, input and output tokens (for the usage book). */
     private readonly onTaskDone?: (worker: string, inTok: number, outTok: number) => void,
     private readonly quota?: QuotaHooks
   ) {
+    this.startHostHeartbeat();
     try { this.history.backfill(this.root()); } catch (err) { log(`worker history: ${err}`); }
     this.restorePlans();
     this.restore();
@@ -1024,15 +1045,16 @@ export class AgentTasks implements vscode.Disposable {
     const p = this.plans.get(id);
     if (p) return { id, worker: 'plan', status: this.planFinished(p) && !this.planTasks(p).some((t) => this.taskBusy(t)) ? p.status as Status : 'running',
       minutes: Math.round(((p.ended ?? Date.now()) - p.started) / 60_000), turns: 0,
-      lastAction: p.status, files: 0, applied: !!p.applied };
+      lastAction: p.status, files: 0, applied: !!p.applied, managedBy: this.watchedPlans.get(id)?.supervisor };
     const original = this.tasks.get(id);
     const t = original && this.latest(original);
     if (!t) return undefined;
     return {
-      id, worker: t.worker, status: t.handoffPending ? 'running' : t.status,
+      id, worker: t.worker, status: this.pendingOutcome(t) ? 'running' : t.status,
       minutes: Math.round(((t.ended ?? Date.now()) - (t.launched ?? t.started)) / 60_000),
       ...this.resetWait(t),
       turns: t.turns, lastAction: t.lastAction, files: t.files?.length ?? 0, applied: Boolean(t.applied),
+      managedBy: this.watchedTasks.get(t.id)?.supervisor,
     };
   }
 
@@ -1132,7 +1154,7 @@ export class AgentTasks implements vscode.Disposable {
       codexTeamUsage: t.codexTeamUsage,
       status: t.status, repo: t.repo, base: t.base, worktree: t.worktree, started: t.started, launched: t.launched, ended: t.ended,
       minutes: t.minutes, maxTurns: t.maxTurns, role: t.role, effort: t.effort, explicitEffort: t.explicitEffort, runner: t.runner, model: t.model,
-      pid: t.pid, supervisor: t.supervisor, links: t.links, snapshotNote: t.snapshotNote, error: t.error,
+      pid: t.pid, supervisor: t.supervisor, supervisorStarted: t.supervisorStarted, links: t.links, snapshotNote: t.snapshotNote, error: t.error,
       runnerError: t.runnerError, quota: t.quota, handedOffTo: t.handedOffTo, handedOffFrom: t.handedOffFrom,
       tried: t.tried, handoffNote: t.handoffNote, lineReason: t.lineReason,
       skipChecks: t.skipChecks, checkConfig: t.checkConfig, phase: t.phase, checks: t.checks, checkFixPending: t.checkFixPending,
@@ -1154,6 +1176,8 @@ export class AgentTasks implements vscode.Disposable {
 
   /** task.json, atomically (tmp + rename), 0o600. Written when queued, at launch, on every status change and at finish. */
   private save(t: Task): void {
+    if (this.watchedTasks.has(t.id)) return;
+    if (t.status !== 'running' && this.taskBusy(t)) this.armCancelRequests();
     const json = JSON.stringify(this.stateOf(t));
     if (json === t.savedJson) return;
     t.savedJson = json;
@@ -1176,6 +1200,497 @@ export class AgentTasks implements vscode.Disposable {
     }
   }
 
+  private hostFile(pid = process.pid): string {
+    return path.join(this.root(), 'hosts', `${pid}.json`);
+  }
+
+  private startHostHeartbeat(): void {
+    const file = this.hostFile();
+    const refresh = (initial = false) => {
+      try {
+        if (initial || !fs.existsSync(file)) {
+          fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+          const tmp = file + '.tmp';
+          fs.writeFileSync(tmp, JSON.stringify({ pid: process.pid, startedAt: this.hostStarted, owner: this.owner }), { mode: 0o600 });
+          fs.renameSync(tmp, file);
+        } else {
+          // Keep the identity readable while another host checks ownership.
+          const now = new Date();
+          fs.utimesSync(file, now, now);
+        }
+      } catch (err) { log(`agent tasks: host heartbeat failed — ${err}`); }
+    };
+    refresh(true);
+    this.hostHeartbeat = setInterval(() => refresh(), 30_000);
+  }
+
+  private hostAlive(host: Supervisor | undefined): boolean {
+    if (!host || !host.supervisor || host.supervisor === process.pid) return false;
+    const pid = host.supervisor;
+    try { process.kill(pid, 0); } catch { return false; }
+    let st: fs.Stats;
+    try { st = fs.statSync(this.hostFile(pid)); }
+    catch (err) {
+      // Legacy hosts need time to collect results or move between steps without a run pid.
+      return (err as NodeJS.ErrnoException).code === 'ENOENT' && host.supervisorStarted === undefined && !!host.legacyAlive;
+    }
+    try {
+      const saved = JSON.parse(fs.readFileSync(this.hostFile(pid), 'utf8'));
+      return (Date.now() - st.mtimeMs < 2 * 60_000 || Date.now() < this.heartbeatGraceUntil) && saved.pid === pid && saved.owner === this.owner &&
+        typeof saved.startedAt === 'number' && (host.supervisorStarted === undefined || host.supervisorStarted === saved.startedAt) &&
+        (process.platform !== 'linux' || processStarted(pid) === saved.startedAt);
+    } catch { return false; }
+  }
+
+  private runAlive(t: Task): boolean {
+    return t.status === 'running' && !!t.pid && fs.existsSync(t.worktree) && sessionPids(t.pid).length > 0;
+  }
+
+  private fileStamp(file: string): string {
+    try {
+      const st = fs.statSync(file);
+      return `${st.mtimeMs}:${st.ctimeMs}:${st.size}`;
+    } catch { return 'missing'; }
+  }
+
+  private taskStamp(t: Task): string[] {
+    return [t.id, ...['task.json', 'log.jsonl'].map((name) => this.fileStamp(path.join(t.dir, name)))];
+  }
+
+  private legacyActive(key: string, running: boolean, stamp: unknown, idleMs: number, waitUntil: number): boolean {
+    if (running) {
+      this.legacyIdle.delete(key);
+      return true;
+    }
+    const json = JSON.stringify(stamp);
+    if (this.legacyIdle.get(key)?.stamp !== json) this.legacyIdle.set(key, { since: Date.now(), stamp: json });
+    return Date.now() < Math.max(this.legacyIdle.get(key)!.since + idleMs, waitUntil + 5 * 60_000);
+  }
+
+  private legacyIdleMs(tasks: Task[], plan?: Plan): number {
+    const phaseTimeout = (phase: string | undefined, config: CheckConfig | undefined) =>
+      phase === 'checking' ? (config?.minutes ?? 20) * 60_000 :
+        phase === 'reviewing' ? this.quota?.reviewTimeoutMs?.() ?? MCP_CALL_TIMEOUT_MS : 0;
+    // Quiet checks and reviewer fallbacks can outlast the ordinary collection grace.
+    return 5 * 60_000 + Math.max(phaseTimeout(plan?.status, plan?.checkConfig),
+      ...tasks.map((t) => phaseTimeout(t.phase, t.checkConfig)));
+  }
+
+  private legacyWaitUntil(tasks: Task[]): number {
+    return Math.max(0, ...tasks.map((t) => t.status === 'queued' ? t.waitUntil ?? 0 : 0));
+  }
+
+  private legacyTaskAlive(t: Task, supervisor: number): boolean {
+    if (!this.taskBusy(t)) return false;
+    // A legacy queue entry may only know its host through a predecessor or slot sibling.
+    const related = t.status === 'queued' ? [...this.tasks.values()].filter((part) =>
+      part.id !== t.id && part.owner === t.owner && part.supervisor === supervisor) : [];
+    const tasks = [t, ...related];
+    const plan = t.status === 'queued' && t.planId ? this.plans.get(t.planId) : undefined;
+    return this.legacyActive(`task:${t.id}:${supervisor}`, tasks.some((part) => this.runAlive(part)) ||
+      (!!plan?.checkPid && sessionPids(plan.checkPid).length > 0),
+      [tasks.map((part) => this.taskStamp(part)), plan && this.fileStamp(this.planFile(plan.id))],
+      this.legacyIdleMs(tasks, plan), this.legacyWaitUntil(tasks));
+  }
+
+  private legacyPlanAlive(p: Plan): boolean {
+    const tasks = this.planTasks(p);
+    return this.legacyActive(`plan:${p.id}:${p.supervisor}`, tasks.some((t) => this.runAlive(t)) ||
+      (!!p.checkPid && sessionPids(p.checkPid).length > 0),
+      [this.fileStamp(this.planFile(p.id)), tasks.map((t) => this.taskStamp(t))],
+      this.legacyIdleMs(tasks, p), this.legacyWaitUntil(tasks));
+  }
+
+  private planSupervisor(p: Plan): Supervisor | undefined {
+    return p.supervisor === undefined ? undefined : { supervisor: p.supervisor, supervisorStarted: p.supervisorStarted,
+      legacyAlive: p.supervisorStarted === undefined && this.legacyPlanAlive(p) };
+  }
+
+  private taskSupervisor(t: Task, seen = new Set<string>()): Supervisor | undefined {
+    if (t.supervisor !== undefined) return { supervisor: t.supervisor, supervisorStarted: t.supervisorStarted,
+      legacyAlive: t.supervisorStarted === undefined && this.legacyTaskAlive(t, t.supervisor) };
+    if (t.status !== 'queued' || seen.has(t.id)) return undefined;
+    seen.add(t.id);
+    const plan = t.planId && this.plans.get(t.planId);
+    if (plan && plan.supervisor !== undefined) return this.planSupervisor(plan);
+    // Older queued records did not save an owner, including ordinary after/slot waits.
+    const predecessors = [t.handedOffFrom, ...this.afterIds(t.after)].filter((id): id is string => !!id);
+    for (const id of predecessors) {
+      const pred = this.tasks.get(id);
+      if (!pred) continue;
+      // Borrowing a legacy predecessor's host: judge it by this waiting task (its waitUntil), not the finished predecessor.
+      const host = pred.supervisor !== undefined && pred.supervisorStarted === undefined
+        ? { supervisor: pred.supervisor, supervisorStarted: undefined, legacyAlive: this.legacyTaskAlive(t, pred.supervisor) }
+        : this.taskSupervisor(pred, seen);
+      if (this.hostAlive(host)) return host;
+    }
+    if (!t.planId && !predecessors.length) {
+      // Legacy slot waits have no links or supervisor, but share their running siblings' host.
+      for (const sibling of this.tasks.values()) {
+        if (sibling.owner !== t.owner || sibling.status !== 'running' || this.missingRun(sibling)) continue;
+        const host = this.taskSupervisor(sibling, seen);
+        if (this.hostAlive(host)) return host;
+      }
+    }
+    return undefined;
+  }
+
+  private missingRun(t: Task): boolean {
+    return t.status === 'running' && !t.phase && !t.checkFixPending && !t.outcomePending &&
+      (!t.pid || !fs.existsSync(t.worktree) || !sessionPids(t.pid).length);
+  }
+
+  private otherSupervisor(t: Task): Supervisor | undefined {
+    const host = this.taskSupervisor(t);
+    return this.hostAlive(host) ? host : undefined;
+  }
+
+  private watchedRunStalled(t: Task, watch: HostWatch): boolean {
+    if (!this.missingRun(t)) {
+      watch.stalledRun = undefined;
+      return false;
+    }
+    // A live host can spend time collecting an exited run. Recover only after both
+    // durable files stay idle for minutes, including when cancellation is pending.
+    const files = this.taskStamp(t);
+    const stamp = JSON.stringify([watch.supervisor, t.pid, watch.json, ...files]);
+    if (watch.stalledRun?.stamp !== stamp) watch.stalledRun = { since: Date.now(), stamp };
+    return Date.now() - watch.stalledRun.since >= 5 * 60_000;
+  }
+
+  private watchTask(t: Task, supervisor = this.otherSupervisor(t)): void {
+    if (!supervisor || this.disposed || this.watchedTasks.has(t.id)) return;
+    this.watchedTasks.set(t.id, { supervisor: supervisor.supervisor, supervisorStarted: supervisor.supervisorStarted, hadSupervisor: t.supervisor !== undefined });
+    this.armHostWatch();
+  }
+
+  private watchPlan(p: Plan): void {
+    if (this.disposed || this.watchedPlans.has(p.id) || !this.hostAlive(this.planSupervisor(p))) return;
+    this.watchedPlans.set(p.id, { supervisor: p.supervisor!, supervisorStarted: p.supervisorStarted });
+    this.armHostWatch();
+  }
+
+  private armHostWatch(): void {
+    if (!this.watchTimer && !this.disposed) {
+      this.lastHostPoll = Date.now();
+      this.watchTimer = setInterval(() => {
+        void this.pollWatched().catch((err) => log(`agent tasks: watching another extension host failed — ${err}`));
+      }, 3000);
+    }
+  }
+
+  private stopHostWatchIfEmpty(): void {
+    if (this.watchedTasks.size || this.watchedPlans.size) return;
+    if (this.watchTimer) clearInterval(this.watchTimer);
+    this.watchTimer = undefined;
+  }
+
+  private managedBy(id: string): string {
+    const watch = this.watchedTasks.get(id) ?? this.watchedPlans.get(id);
+    return watch ? ` · managed by another extension host (pid ${watch.supervisor})` : '';
+  }
+
+  /** Discover continuations and plan steps saved by the supervisor since our restore. */
+  private loadWatchedTasks(): boolean {
+    let names: string[];
+    try { names = fs.readdirSync(this.root()); } catch { return false; }
+    let changed = false;
+    for (const t of this.tasks.values()) {
+      const pred = t.handedOffFrom && this.tasks.get(t.handedOffFrom);
+      if (pred && this.watchedTasks.has(pred.id) && !pred.handedOffTo) {
+        pred.handedOffTo = t.id;
+        changed = true;
+      }
+    }
+    const pending = names.filter((id) => !this.tasks.has(id)).flatMap((id) => {
+      const dir = path.join(this.root(), id);
+      let stamp = '';
+      try { const st = fs.statSync(path.join(dir, 'task.json')); stamp = `${st.mtimeMs}:${st.ctimeMs}:${st.size}`; } catch { /* not a task yet */ }
+      let cached = this.discoveredTasks.get(id);
+      if (!cached || cached.stamp !== stamp) {
+        const j = stamp ? this.readState(dir) : undefined;
+        cached = { stamp, task: j ? this.parseTask(dir, j) : undefined };
+        this.discoveredTasks.set(id, cached);
+      }
+      const t = cached.task;
+      return t ? [t] : [];
+    });
+    const followed = new Set([...this.watchedTasks.keys()].flatMap((id) => this.handoffLine(this.tasks.get(id)!).map((t) => t.id)));
+    let added = true;
+    while (added) {
+      added = false;
+      for (const t of pending) {
+        if (this.tasks.has(t.id)) continue;
+        const pred = t.handedOffFrom && this.tasks.get(t.handedOffFrom);
+        const plan = t.planId && this.plans.get(t.planId);
+        const linked = [...followed].some((id) => this.tasks.get(id)?.handedOffTo === t.id);
+        if (!linked && !(pred && followed.has(pred.id)) && !(plan && this.watchedPlans.has(plan.id))) continue;
+        this.tasks.set(t.id, t);
+        followed.add(t.id);
+        this.watchTask(t, this.otherSupervisor(t) ??
+          (pred ? this.watchedTasks.get(pred.id) : undefined) ?? (plan ? this.watchedPlans.get(plan.id) : undefined));
+        if (pred && !pred.handedOffTo) pred.handedOffTo = t.id;
+        added = true;
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  /** One poller follows every record whose writer is another extension host. */
+  private async pollWatched(): Promise<void> {
+    const now = Date.now();
+    const gap = now - this.lastHostPoll;
+    this.lastHostPoll = now;
+    if (this.disposed) return;
+    // Before the busy check: a resume during a poll or restore must still get its heartbeat grace.
+    if (gap > 60_000) {
+      // On resume, let live hosts refresh before judging old heartbeats or idle state.
+      this.heartbeatGraceUntil = now + 35_000;
+      for (const idle of this.legacyIdle.values()) idle.since = Math.min(now, idle.since + gap);
+      for (const watch of [...this.watchedTasks.values(), ...this.watchedPlans.values()]) {
+        if (watch.stalledRun) watch.stalledRun.since = Math.min(now, watch.stalledRun.since + gap);
+      }
+    }
+    if (this.restoring || this.watchPolling) return;
+    this.watchPolling = true;
+    let changed = false;
+    try {
+      for (const [id, watch] of this.watchedPlans) {
+        const p = this.plans.get(id)!;
+        const saved = this.readPlan(id);
+        const json = saved && JSON.stringify(saved);
+        if (saved && saved.owner === this.owner) {
+          for (const key of Object.keys(p)) delete (p as unknown as Record<string, unknown>)[key];
+          Object.assign(p, saved);
+          changed = json !== watch.json || changed;
+          watch.json = json;
+        }
+        if (p.supervisor && p.supervisor !== process.pid) {
+          watch.supervisor = p.supervisor;
+          watch.supervisorStarted = p.supervisorStarted;
+        }
+      }
+      // Refresh links before discovering new tasks, then keep the same objects and runtime handles.
+      for (const [id, watch] of this.watchedTasks) {
+        const t = this.tasks.get(id)!;
+        const j = this.readState(t.dir);
+        const json = j && JSON.stringify(j);
+        if (j) {
+          const saved = this.parseTask(t.dir, j);
+          if (saved) {
+            // Reapply durable state even after a local cancellation overlay; runtime handles stay ours.
+            const { waiters, googleText, lastOutput, ...state } = saved;
+            Object.assign(t, state);
+            changed = json !== watch.json || changed;
+            watch.json = json;
+          }
+        }
+        if (t.supervisor && t.supervisor !== process.pid) {
+          watch.supervisor = t.supervisor;
+          watch.supervisorStarted = t.supervisorStarted;
+          watch.hadSupervisor = true;
+        }
+      }
+      changed = this.loadWatchedTasks() || changed;
+      // Keep the original deadline across every continuation, including ones an older host starts after a kill.
+      for (const [id, watch] of this.watchedPlans) {
+        const p = this.plans.get(id)!;
+        watch.cancelAt ??= this.cancelRequestedAt({ dir: this.planDir(p) });
+        if (watch.cancelAt !== undefined) for (const t of this.planTasks(p)) this.forwardCancelRequest(t, watch.cancelAt);
+      }
+      for (const [id, watch] of this.watchedTasks) {
+        const t = this.tasks.get(id)!;
+        watch.cancelAt ??= this.cancelRequestedAt(t);
+        if (watch.cancelAt !== undefined) for (const part of this.handoffLine(t).slice(1)) this.forwardCancelRequest(part, watch.cancelAt);
+      }
+      const busy = new Map([...this.tasks.values()].map((t) => [t.id, this.taskBusy(t)]));
+      for (const [id, watch] of this.watchedTasks) {
+        const t = this.tasks.get(id)!;
+        const cancelAt = watch.cancelAt;
+        const line = this.handoffLine(t);
+        const lineBusy = line.some((part) => busy.get(part.id) || (part.handedOffTo && !this.tasks.has(part.handedOffTo)));
+        const timedOut = cancelAt !== undefined && Date.now() - cancelAt >= 20_000;
+        const host = { ...watch, legacyAlive: watch.supervisorStarted === undefined && this.legacyTaskAlive(t, watch.supervisor) };
+        if (busy.get(id) && (!this.hostAlive(host) || (watch.hadSupervisor && t.supervisor === undefined) || t.supervisor === process.pid ||
+            this.watchedRunStalled(t, watch))) {
+          this.watchedTasks.delete(id); // adoption can now save and arm local watchers, exactly once
+          if (cancelAt !== undefined) this.writeCancelRequest(t.dir, cancelAt);
+          await this.adoptRestored(t);
+          for (const wake of t.waiters.splice(0)) wake();
+          changed = true;
+          continue;
+        }
+        if (timedOut && t.status === 'running' && t.pid && watch.killedPid !== t.pid) {
+          watch.killedPid = t.pid;
+          this.kill(t);
+        }
+        if (timedOut && t.status === 'queued') watch.cancelled = true;
+        if (cancelAt !== undefined && (!busy.get(id) || watch.cancelled)) {
+          // Keep watching a cancelled queue entry: an older host may still launch its in-memory copy.
+          this.cancelledView(t);
+          for (const wake of t.waiters.splice(0)) wake();
+          changed = true;
+        }
+        if (!busy.get(id) && (!t.handedOffTo || this.tasks.has(t.handedOffTo)) && (cancelAt === undefined || !lineBusy)) {
+          if (cancelAt !== undefined) for (const part of line) this.removeCancelRequest(part);
+          this.watchedTasks.delete(id);
+          for (const wake of t.waiters.splice(0)) wake();
+          changed = true;
+          continue;
+        }
+        if (t.handedOffTo && this.tasks.has(t.handedOffTo)) for (const wake of t.waiters.splice(0)) wake();
+      }
+      for (const [id, watch] of this.watchedPlans) {
+        const p = this.plans.get(id)!;
+        const finished = this.planFinished(p) && !this.planTasks(p).some((t) => busy.get(t.id));
+        const host = { ...watch, legacyAlive: watch.supervisorStarted === undefined && this.legacyPlanAlive(p) };
+        if (!this.hostAlive(host) || p.supervisor === undefined || p.supervisor === process.pid) {
+          this.watchedPlans.delete(id);
+          this.honourPlanCancelRequest(p);
+          void this.advancePlan(p).catch((err) => log(`agent plan ${id}: recovery failed — ${err}`));
+          changed = true;
+          continue;
+        }
+        if (watch.cancelAt !== undefined && (finished || Date.now() - watch.cancelAt >= 20_000)) {
+          if (p.checkPid && watch.killedPid !== p.checkPid) {
+            watch.killedPid = p.checkPid;
+            killSession(p.checkPid, 'SIGKILL');
+          }
+          p.status = 'cancelled'; p.error = 'stopped by the lead'; p.ended ??= Date.now();
+          changed = true;
+        }
+        if (finished) {
+          if (watch.cancelAt !== undefined) this.removeCancelRequest({ dir: this.planDir(p) });
+          this.watchedPlans.delete(id);
+          changed = true;
+        }
+      }
+      if (changed && !this.disposed) {
+        this.render();
+        void this.promote().catch((err) => log(`agent tasks: promoting after a host refresh failed — ${err}`));
+      }
+    } finally {
+      this.watchPolling = false;
+      this.stopHostWatchIfEmpty();
+    }
+  }
+
+  /** Restore and cross-host refresh use exactly the same durable fields. */
+  private parseTask(dir: string, j: Record<string, unknown>): Task | undefined {
+    const name = path.basename(dir);
+    if (j.owner !== this.owner) return undefined;
+    const started = typeof j.started === 'number' ? j.started : 0;
+    const launched = typeof j.launched === 'number' ? j.launched : j.launched === null || j.status === 'queued' ? null : undefined;
+    const status = (['queued', 'running', 'done', 'failed', 'cancelled'] as const).includes(j.status as Status) ? (j.status as Status) : 'failed';
+    if (status === 'queued' || status === 'running') {
+      if (typeof j.repo !== 'string' || typeof j.base !== 'string' || typeof j.worktree !== 'string' || typeof j.minutes !== 'number') return undefined;
+    }
+    const t: Task = {
+      id: typeof j.id === 'string' ? j.id : name,
+      owner: this.owner,
+      worker: typeof j.worker === 'string' ? j.worker : '?',
+      task: typeof j.task === 'string' ? j.task : '',
+      context: typeof j.context === 'string' ? j.context : undefined,
+      team: j.team === true,
+      teamMembers: typeof j.teamMembers === 'number' ? j.teamMembers : undefined,
+      codexHome: typeof j.codexHome === 'string' ? j.codexHome : undefined,
+      codexThreadId: typeof j.codexThreadId === 'string' ? j.codexThreadId : undefined,
+      codexTeamUsage: j.codexTeamUsage && typeof j.codexTeamUsage === 'object' &&
+        typeof (j.codexTeamUsage as CodexTeamUsage).inTok === 'number' && typeof (j.codexTeamUsage as CodexTeamUsage).outTok === 'number' &&
+        typeof (j.codexTeamUsage as CodexTeamUsage).members === 'number' ? j.codexTeamUsage as CodexTeamUsage : undefined,
+      after: typeof j.after === 'string' ? j.after : Array.isArray(j.after) ? j.after.filter((x): x is string => typeof x === 'string') : undefined,
+      resolves: Array.isArray(j.resolves) ? j.resolves.filter((x): x is string => typeof x === 'string') : undefined,
+      planId: typeof j.planId === 'string' ? j.planId : undefined,
+      planKey: typeof j.planKey === 'string' ? j.planKey : undefined,
+      planKind: j.planKind === 'step' || j.planKind === 'integration' || j.planKind === 'checks' || j.planKind === 'review' ? j.planKind : undefined,
+      overlay: typeof j.overlay === 'string' ? j.overlay : undefined,
+      conflictNote: typeof j.conflictNote === 'string' ? j.conflictNote : undefined,
+      conflictedFiles: Array.isArray(j.conflictedFiles) ? j.conflictedFiles.filter((x): x is string => typeof x === 'string') : undefined,
+      result: typeof j.result === 'string' ? j.result : undefined,
+      status,
+      dir, repo: typeof j.repo === 'string' ? j.repo : '',
+      base: typeof j.base === 'string' ? j.base : '',
+      worktree: typeof j.worktree === 'string' ? j.worktree : '',
+      started: started || Date.now(),
+      launched,
+      ended: typeof j.ended === 'number' ? j.ended : undefined,
+      pid: typeof j.pid === 'number' ? j.pid : undefined,
+      supervisor: typeof j.supervisor === 'number' ? j.supervisor : undefined,
+      supervisorStarted: typeof j.supervisorStarted === 'number' ? j.supervisorStarted : undefined,
+      turns: typeof j.turns === 'number' ? j.turns : 0,
+      toolUses: typeof j.toolUses === 'number' ? j.toolUses : 0,
+      lastAction: typeof j.lastAction === 'string' ? j.lastAction : undefined,
+      report: typeof j.report === 'string' ? j.report : undefined,
+      error: typeof j.error === 'string' ? j.error : undefined,
+      runnerError: typeof j.runnerError === 'string' ? j.runnerError : undefined,
+      quota: j.quota && typeof j.quota === 'object' && typeof (j.quota as Task['quota'])?.message === 'string' &&
+        typeof (j.quota as Task['quota'])?.at === 'number' ? j.quota as Task['quota'] : undefined,
+      handedOffTo: typeof j.handedOffTo === 'string' ? j.handedOffTo : undefined,
+      handedOffFrom: typeof j.handedOffFrom === 'string' ? j.handedOffFrom : undefined,
+      lineReason: ['checks', 'review', 'resolve', 'integration'].includes(String(j.lineReason)) ? j.lineReason as LineReason : j.handedOffFrom ? 'quota' : undefined,
+      skipChecks: j.skipChecks === true,
+      skipReview: j.skipReview === true,
+      checkConfig: j.checkConfig && typeof (j.checkConfig as CheckConfig).command === 'string' ? j.checkConfig as CheckConfig : undefined,
+      phase: j.phase === 'checking' || j.phase === 'reviewing' ? j.phase : undefined,
+      checks: j.checks && typeof (j.checks as CheckResult).command === 'string' && typeof (j.checks as CheckResult).passed === 'boolean' ? j.checks as CheckResult : undefined,
+      review: j.review && ['on', 'hold', 'fix'].includes((j.review as TaskReview).mode) && typeof (j.review as TaskReview).ms === 'number' && typeof (j.review as TaskReview).at === 'number' ? j.review as TaskReview : undefined,
+      reviewRounds: Array.isArray(j.reviewRounds) ? j.reviewRounds as ReviewRound[] : undefined,
+      afterReview: j.afterReview === true || undefined,
+      fixReason: j.fixReason === 'review' ? 'review' : undefined,
+      checkFixPending: j.checkFixPending === true,
+      tried: Array.isArray(j.tried) ? j.tried.filter((x): x is string => typeof x === 'string') : undefined,
+      handoffNote: typeof j.handoffNote === 'string' ? j.handoffNote : undefined,
+      costUsd: typeof j.costUsd === 'number' ? j.costUsd : undefined,
+      inTok: typeof j.inTok === 'number' ? j.inTok : undefined,
+      outTok: typeof j.outTok === 'number' ? j.outTok : undefined,
+      patchFile: typeof j.patchFile === 'string' ? j.patchFile : undefined,
+      stat: typeof j.stat === 'string' ? j.stat : undefined,
+      files: Array.isArray(j.files) ? j.files.filter((x): x is string => typeof x === 'string') : undefined,
+      written: new Set(Array.isArray(j.written) ? j.written.filter((x): x is string => typeof x === 'string') : []),
+      sideEffects: Array.isArray(j.sideEffects) ? j.sideEffects.filter((x): x is string => typeof x === 'string') : undefined,
+      links: Array.isArray(j.links) ? j.links.filter((x): x is string => typeof x === 'string') : undefined,
+      snapshotNote: typeof j.snapshotNote === 'string' ? j.snapshotNote : undefined,
+      minutes: typeof j.minutes === 'number' ? j.minutes : TASK_LIMITS.minutes.default,
+      maxTurns: typeof j.maxTurns === 'number' ? j.maxTurns : TASK_LIMITS.turns.default,
+      lastText: typeof j.lastText === 'string' ? j.lastText : undefined,
+      lastOutput: typeof j.lastOutput === 'number' ? j.lastOutput : undefined,
+      cancelling: j.cancelling === true,
+      runner: typeof j.runner === 'string' && (['claude', 'codex', 'google'] as const).includes(j.runner as 'claude' | 'codex' | 'google') ? (j.runner as Task['runner']) : undefined,
+      model: typeof j.model === 'string' ? j.model : undefined,
+      google: j.google && typeof j.google === 'object' && (j.google as { ctx?: AgyContext }).ctx
+        ? j.google as Task['google']
+        : undefined,
+      agyHome: typeof j.agyHome === 'string' ? j.agyHome : undefined,
+      conversationId: typeof j.conversationId === 'string' ? j.conversationId : undefined,
+      memberConversationIds: Array.isArray(j.memberConversationIds) ? j.memberConversationIds.filter((x): x is string => typeof x === 'string') : undefined,
+      swarmAllowed: Array.isArray(j.swarmAllowed) ? j.swarmAllowed.filter((x): x is string => typeof x === 'string') : undefined,
+      swarmMembers: stringRecord(j.swarmMembers), swarmScopes: stringRecord(j.swarmScopes),
+      googleScope: typeof j.googleScope === 'string' ? j.googleScope : undefined,
+      offModel: Array.isArray(j.offModel) ? j.offModel.filter((x) => x && typeof x.name === 'string' && typeof x.model === 'string' && typeof x.at === 'number') : undefined,
+      offModelWarned: j.offModelWarned === true,
+      denied: Array.isArray(j.denied) ? (j.denied as AgyDenied[]) : undefined,
+      continuations: typeof j.continuations === 'number' ? j.continuations : 0,
+      refusedActions: Array.isArray(j.refusedActions) ? j.refusedActions as AgyDenied[] : undefined,
+      outsideWrites: Array.isArray(j.outsideWrites) ? j.outsideWrites.filter((x): x is string => typeof x === 'string') : undefined,
+      googleText: new Map(),
+      role: typeof j.role === 'string' ? j.role : undefined,
+      effort: typeof j.effort === 'string' ? (j.effort as Effort) : undefined,
+      explicitEffort: typeof j.explicitEffort === 'string' ? (j.explicitEffort as Effort) : undefined,
+      applied: j.applied === true,
+      briefing: this.readBriefingSummary(j.briefing),
+      recorded: j.recorded === true,
+      waitUntil: typeof j.waitUntil === 'number' ? j.waitUntil : undefined,
+      waitReason: typeof j.waitReason === 'string' ? j.waitReason : undefined,
+      resetWaits: typeof j.resetWaits === 'number' ? j.resetWaits : undefined,
+      routeWorker: typeof j.routeWorker === 'string' ? j.routeWorker : undefined,
+      resetRoutePending: j.resetRoutePending === true,
+      outcomePending: j.outcomePending === true,
+      waiters: [],
+    };
+    return t;
+  }
+
   /** Loads this window's not-too-old tasks from disk, so wait/apply/list see them at once. */
   private restore(): void {
     let names: string[];
@@ -1191,117 +1706,15 @@ export class AgentTasks implements vscode.Disposable {
       if (!j) continue;
       // Another window's task, an unknown shape or a task older than KEEP_DAYS: not ours to load.
       if (j.owner !== this.owner) continue;
-      const started = typeof j.started === 'number' ? j.started : 0;
-      const launched = typeof j.launched === 'number' ? j.launched : j.launched === null || j.status === 'queued' ? null : undefined;
-      if (Date.now() - (launched ?? started) > KEEP_DAYS * 86_400_000 && j.status !== 'queued' && !keep.has(name)) continue;
-      const status = (['queued', 'running', 'done', 'failed', 'cancelled'] as const).includes(j.status as Status) ? (j.status as Status) : 'failed';
-      if (status === 'queued' || status === 'running') {
-        if (typeof j.repo !== 'string' || typeof j.base !== 'string' || typeof j.worktree !== 'string' || typeof j.minutes !== 'number') continue;
-      }
-      const t: Task = {
-        id: typeof j.id === 'string' ? j.id : name,
-        owner: this.owner,
-        worker: typeof j.worker === 'string' ? j.worker : '?',
-        task: typeof j.task === 'string' ? j.task : '',
-        context: typeof j.context === 'string' ? j.context : undefined,
-        team: j.team === true,
-        teamMembers: typeof j.teamMembers === 'number' ? j.teamMembers : undefined,
-        codexHome: typeof j.codexHome === 'string' ? j.codexHome : undefined,
-        codexThreadId: typeof j.codexThreadId === 'string' ? j.codexThreadId : undefined,
-        codexTeamUsage: j.codexTeamUsage && typeof j.codexTeamUsage === 'object' &&
-          typeof (j.codexTeamUsage as CodexTeamUsage).inTok === 'number' && typeof (j.codexTeamUsage as CodexTeamUsage).outTok === 'number' &&
-          typeof (j.codexTeamUsage as CodexTeamUsage).members === 'number' ? j.codexTeamUsage as CodexTeamUsage : undefined,
-        after: typeof j.after === 'string' ? j.after : Array.isArray(j.after) ? j.after.filter((x): x is string => typeof x === 'string') : undefined,
-        resolves: Array.isArray(j.resolves) ? j.resolves.filter((x): x is string => typeof x === 'string') : undefined,
-        planId: typeof j.planId === 'string' ? j.planId : undefined,
-        planKey: typeof j.planKey === 'string' ? j.planKey : undefined,
-        planKind: j.planKind === 'step' || j.planKind === 'integration' || j.planKind === 'checks' || j.planKind === 'review' ? j.planKind : undefined,
-        overlay: typeof j.overlay === 'string' ? j.overlay : undefined,
-        conflictNote: typeof j.conflictNote === 'string' ? j.conflictNote : undefined,
-        conflictedFiles: Array.isArray(j.conflictedFiles) ? j.conflictedFiles.filter((x): x is string => typeof x === 'string') : undefined,
-        result: typeof j.result === 'string' ? j.result : undefined,
-        status,
-        dir, repo: typeof j.repo === 'string' ? j.repo : '',
-        base: typeof j.base === 'string' ? j.base : '',
-        worktree: typeof j.worktree === 'string' ? j.worktree : '',
-        started: started || Date.now(),
-        launched,
-        ended: typeof j.ended === 'number' ? j.ended : undefined,
-        pid: typeof j.pid === 'number' ? j.pid : undefined,
-        supervisor: typeof j.supervisor === 'number' ? j.supervisor : undefined,
-        turns: typeof j.turns === 'number' ? j.turns : 0,
-        toolUses: typeof j.toolUses === 'number' ? j.toolUses : 0,
-        lastAction: typeof j.lastAction === 'string' ? j.lastAction : undefined,
-        report: typeof j.report === 'string' ? j.report : undefined,
-        error: typeof j.error === 'string' ? j.error : undefined,
-        runnerError: typeof j.runnerError === 'string' ? j.runnerError : undefined,
-        quota: j.quota && typeof j.quota === 'object' && typeof (j.quota as Task['quota'])?.message === 'string' &&
-          typeof (j.quota as Task['quota'])?.at === 'number' ? j.quota as Task['quota'] : undefined,
-        handedOffTo: typeof j.handedOffTo === 'string' ? j.handedOffTo : undefined,
-        handedOffFrom: typeof j.handedOffFrom === 'string' ? j.handedOffFrom : undefined,
-        lineReason: ['checks', 'review', 'resolve', 'integration'].includes(String(j.lineReason)) ? j.lineReason as LineReason : j.handedOffFrom ? 'quota' : undefined,
-        skipChecks: j.skipChecks === true,
-        skipReview: j.skipReview === true,
-        checkConfig: j.checkConfig && typeof (j.checkConfig as CheckConfig).command === 'string' ? j.checkConfig as CheckConfig : undefined,
-        phase: j.phase === 'checking' || j.phase === 'reviewing' ? j.phase : undefined,
-        checks: j.checks && typeof (j.checks as CheckResult).command === 'string' && typeof (j.checks as CheckResult).passed === 'boolean' ? j.checks as CheckResult : undefined,
-        review: j.review && ['on', 'hold', 'fix'].includes((j.review as TaskReview).mode) && typeof (j.review as TaskReview).ms === 'number' && typeof (j.review as TaskReview).at === 'number' ? j.review as TaskReview : undefined,
-        reviewRounds: Array.isArray(j.reviewRounds) ? j.reviewRounds as ReviewRound[] : undefined,
-        afterReview: j.afterReview === true || undefined,
-        fixReason: j.fixReason === 'review' ? 'review' : undefined,
-        checkFixPending: j.checkFixPending === true,
-        handoffPending: j.checkFixPending === true,
-        tried: Array.isArray(j.tried) ? j.tried.filter((x): x is string => typeof x === 'string') : undefined,
-        handoffNote: typeof j.handoffNote === 'string' ? j.handoffNote : undefined,
-        costUsd: typeof j.costUsd === 'number' ? j.costUsd : undefined,
-        inTok: typeof j.inTok === 'number' ? j.inTok : undefined,
-        outTok: typeof j.outTok === 'number' ? j.outTok : undefined,
-        patchFile: typeof j.patchFile === 'string' ? j.patchFile : undefined,
-        stat: typeof j.stat === 'string' ? j.stat : undefined,
-        files: Array.isArray(j.files) ? j.files.filter((x): x is string => typeof x === 'string') : undefined,
-        written: new Set(Array.isArray(j.written) ? j.written.filter((x): x is string => typeof x === 'string') : []),
-        sideEffects: Array.isArray(j.sideEffects) ? j.sideEffects.filter((x): x is string => typeof x === 'string') : undefined,
-        links: Array.isArray(j.links) ? j.links.filter((x): x is string => typeof x === 'string') : undefined,
-        snapshotNote: typeof j.snapshotNote === 'string' ? j.snapshotNote : undefined,
-        minutes: typeof j.minutes === 'number' ? j.minutes : TASK_LIMITS.minutes.default,
-        maxTurns: typeof j.maxTurns === 'number' ? j.maxTurns : TASK_LIMITS.turns.default,
-        lastText: typeof j.lastText === 'string' ? j.lastText : undefined,
-        lastOutput: typeof j.lastOutput === 'number' ? j.lastOutput : undefined,
-        cancelling: j.cancelling === true,
-        runner: typeof j.runner === 'string' && (['claude', 'codex', 'google'] as const).includes(j.runner as 'claude' | 'codex' | 'google') ? (j.runner as Task['runner']) : undefined,
-        model: typeof j.model === 'string' ? j.model : undefined,
-        google: j.google && typeof j.google === 'object' && (j.google as { ctx?: AgyContext }).ctx
-          ? j.google as Task['google']
-          : undefined,
-        agyHome: typeof j.agyHome === 'string' ? j.agyHome : undefined,
-        conversationId: typeof j.conversationId === 'string' ? j.conversationId : undefined,
-        memberConversationIds: Array.isArray(j.memberConversationIds) ? j.memberConversationIds.filter((x): x is string => typeof x === 'string') : undefined,
-        swarmAllowed: Array.isArray(j.swarmAllowed) ? j.swarmAllowed.filter((x): x is string => typeof x === 'string') : undefined,
-        swarmMembers: stringRecord(j.swarmMembers), swarmScopes: stringRecord(j.swarmScopes),
-        googleScope: typeof j.googleScope === 'string' ? j.googleScope : undefined,
-        offModel: Array.isArray(j.offModel) ? j.offModel.filter((x) => x && typeof x.name === 'string' && typeof x.model === 'string' && typeof x.at === 'number') : undefined,
-        offModelWarned: j.offModelWarned === true,
-        denied: Array.isArray(j.denied) ? (j.denied as AgyDenied[]) : undefined,
-        continuations: typeof j.continuations === 'number' ? j.continuations : 0,
-        refusedActions: Array.isArray(j.refusedActions) ? j.refusedActions as AgyDenied[] : undefined,
-        outsideWrites: Array.isArray(j.outsideWrites) ? j.outsideWrites.filter((x): x is string => typeof x === 'string') : undefined,
-        googleText: new Map(),
-        role: typeof j.role === 'string' ? j.role : undefined,
-        effort: typeof j.effort === 'string' ? (j.effort as Effort) : undefined,
-        explicitEffort: typeof j.explicitEffort === 'string' ? (j.explicitEffort as Effort) : undefined,
-        applied: j.applied === true,
-        briefing: this.readBriefingSummary(j.briefing),
-        recorded: j.recorded === true,
-        waitUntil: typeof j.waitUntil === 'number' ? j.waitUntil : undefined,
-        waitReason: typeof j.waitReason === 'string' ? j.waitReason : undefined,
-        resetWaits: typeof j.resetWaits === 'number' ? j.resetWaits : undefined,
-        routeWorker: typeof j.routeWorker === 'string' ? j.routeWorker : undefined,
-        resetRoutePending: j.resetRoutePending === true,
-        outcomePending: j.outcomePending === true,
-        waiters: [],
-      };
+      const t = this.parseTask(dir, j);
+      if (!t) continue;
+      if (Date.now() - (t.launched ?? (typeof j.started === 'number' ? j.started : 0)) > KEEP_DAYS * 86_400_000 && t.status !== 'queued' && !keep.has(name)) continue;
       t.savedJson = JSON.stringify(this.stateOf(t));
       this.tasks.set(t.id, t);
+    }
+    for (const t of this.tasks.values()) {
+      if (this.taskBusy(t) || this.cancelRequestedAt(t) !== undefined) this.watchTask(t);
+      if (!this.watchedTasks.has(t.id)) t.handoffPending = t.checkFixPending;
     }
     // start() saves the successor before its predecessor's link. Repair that small restart gap.
     for (const t of this.tasks.values()) {
@@ -1325,88 +1738,88 @@ export class AgentTasks implements vscode.Disposable {
       } catch (err) { log(`agent task ${t.id}: retaining saved commits failed — ${err}`); }
       // Task state survives a host restart; restore its still-live plan block as well.
       if (t.quota?.until && t.quota.until > Date.now()) await this.quota?.exhausted(t.worker, t.quota.until, t.quota.message, t.quota.scopes);
-      if (t.phase === 'checking' || t.phase === 'reviewing' || t.checkFixPending) {
-        if (t.supervisor && t.supervisor !== process.pid) {
-          try { process.kill(t.supervisor, 0); continue; } catch { /* take over */ }
-        }
-        // A previous check may still be alive, including its children. Stop it before removing its checkout.
-        if (t.pid) killSession(t.pid, 'SIGKILL');
-        t.pid = undefined;
-        t.supervisor = process.pid;
-        if (t.phase === 'reviewing') void this.runReview(t, t.review?.mode ?? 'on').catch((err) => log(`agent task ${t.id}: review recovery failed — ${err}`));
-        else if (t.phase === 'checking') void this.runChecks(t).catch((err) => log(`agent task ${t.id}: checks recovery failed — ${err}`));
-        else if (t.fixReason === 'review') void this.completeReview(t);
-        else void this.completeChecks(t);
-        continue;
-      }
-      if (t.status === 'done' || t.status === 'failed' || t.status === 'cancelled') {
-        if (t.outcomePending) {
-          if (t.supervisor && t.supervisor !== process.pid) {
-            try { process.kill(t.supervisor, 0); continue; } catch { /* take over */ }
-          }
-          t.supervisor = process.pid;
-          void this.completeRun(t).catch((err) => log(`agent task ${t.id}: finish recovery failed — ${err}`));
-          continue;
-        }
-        this.recordFinal(t);
-        if (t.patchFile && !fs.existsSync(t.patchFile)) {
-          t.patchFile = undefined;
-          t.result = t.base || t.result;
-          this.save(t);
-        }
-        continue;
-      }
-      if (t.status === 'queued') {
-        if (t.waitUntil) this.armReset(t);
-        continue; // promote() below starts it
-      }
-      if (!t.pid || !fs.existsSync(t.worktree)) {
-        // A task from before runs survived restarts: its worktree went with the old host.
-        t.status = 'failed';
-        t.error ??= 'its worktree is gone — the extension host stopped before agent tasks survived restarts';
-        t.ended = Date.now();
-        this.save(t);
-        this.recordFinal(t);
-        log(`agent task ${t.id}: not re-attached — ${t.error}`);
-        continue;
-      }
-      // Another live host manages it only if that pid is alive AND the run still is — after a reboot a stale
-      // supervisor pid can belong to an unrelated process, and nobody else will ever finish a dead run.
-      if (t.supervisor && t.supervisor !== process.pid && sessionPids(t.pid).length > 0) {
-        try {
-          process.kill(t.supervisor, 0);
-          continue; // another live host is managing it
-        } catch {
-          /* that host is gone — take over */
-        }
-      }
-      t.supervisor = process.pid;
-      const offset = this.replay(t);
-      try {
-        t.tail = { fd: fs.openSync(path.join(t.dir, 'log.jsonl'), 'r'), offset, buf: '' };
-      } catch {
-        t.tail = { fd: -1, offset, buf: '' }; // no log yet; pump tolerates it
-      }
-      if (sessionPids(t.pid).length > 0) {
-        // Still running: re-arm its limits for the time that is left.
-        log(`agent task ${t.id}: re-attached after a restart — running, ${t.turns} ${t.runner === 'codex' || t.runner === 'google' ? 'steps' : 'turns'} so far`);
-        try {
-          t.lastOutput = fs.statSync(path.join(t.dir, 'log.jsonl')).mtimeMs; // idle counts from the log, not the restart
-        } catch {
-          /* no log yet */
-        }
-        if (!(t.runner === 'google' && t.team && t.googleResult)) this.armWatchers(t, (t.launched ?? t.started) + t.minutes * 60_000 - Date.now());
-        this.watch(t);
-        this.stopGoogleAfterResult(t);
-        // The old host may have exited between saving a proactive stop and killing its runner.
-        if (t.quota?.proactive) this.kill(t);
-      } else {
-        log(`agent task ${t.id}: re-attached after a restart — it finished while the window was away`);
-        void this.endRun(t, null);
-      }
-      this.save(t);
+      if (this.watchedTasks.has(t.id)) continue;
+      if (this.otherSupervisor(t) && this.taskBusy(t)) this.watchTask(t);
+      else await this.adoptRestored(t);
     }
     await this.promote();
+  }
+
+  /** The same recovery path is used at startup and after a watched supervisor dies. */
+  private async adoptRestored(t: Task): Promise<void> {
+    if (this.disposed) return;
+    t.handoffPending = t.checkFixPending;
+    if (this.honourCancelRequest(t) && t.status !== 'running') return;
+    if (t.phase === 'checking' || t.phase === 'reviewing' || t.checkFixPending) {
+      // A previous check may still be alive, including its children. Stop it before removing its checkout.
+      if (t.pid) killSession(t.pid, 'SIGKILL');
+      t.pid = undefined;
+      t.supervisor = process.pid;
+      t.supervisorStarted = this.hostStarted;
+      if (t.phase === 'reviewing') void this.runReview(t, t.review?.mode ?? 'on').catch((err) => log(`agent task ${t.id}: review recovery failed — ${err}`));
+      else if (t.phase === 'checking') void this.runChecks(t).catch((err) => log(`agent task ${t.id}: checks recovery failed — ${err}`));
+      else if (t.fixReason === 'review') void this.completeReview(t);
+      else void this.completeChecks(t);
+      return;
+    }
+    if (t.status === 'done' || t.status === 'failed' || t.status === 'cancelled') {
+      if (t.outcomePending) {
+        t.supervisor = process.pid;
+        t.supervisorStarted = this.hostStarted;
+        void this.completeRun(t).catch((err) => log(`agent task ${t.id}: finish recovery failed — ${err}`));
+        return;
+      }
+      this.recordFinal(t);
+      if (t.patchFile && !fs.existsSync(t.patchFile)) {
+        t.patchFile = undefined;
+        t.result = t.base || t.result;
+        this.save(t);
+      }
+      return;
+    }
+    if (t.status === 'queued') {
+      t.supervisor = process.pid;
+      t.supervisorStarted = this.hostStarted;
+      this.save(t);
+      if (t.waitUntil) this.armReset(t);
+      return; // promote() starts it
+    }
+    if (!t.pid || !fs.existsSync(t.worktree)) {
+      // A task from before runs survived restarts: its worktree went with the old host.
+      t.status = t.cancelling ? 'cancelled' : 'failed';
+      t.error ??= 'its worktree is gone — the extension host stopped before agent tasks survived restarts';
+      t.ended = Date.now();
+      this.save(t);
+      this.recordFinal(t);
+      log(`agent task ${t.id}: not re-attached — ${t.error}`);
+      return;
+    }
+    t.supervisor = process.pid;
+    t.supervisorStarted = this.hostStarted;
+    const offset = this.replay(t);
+    try {
+      t.tail = { fd: fs.openSync(path.join(t.dir, 'log.jsonl'), 'r'), offset, buf: '' };
+    } catch {
+      t.tail = { fd: -1, offset, buf: '' }; // no log yet; pump tolerates it
+    }
+    if (sessionPids(t.pid).length > 0) {
+      // Still running: re-arm its limits for the time that is left.
+      log(`agent task ${t.id}: re-attached after a restart — running, ${t.turns} ${t.runner === 'codex' || t.runner === 'google' ? 'steps' : 'turns'} so far`);
+      try {
+        t.lastOutput = fs.statSync(path.join(t.dir, 'log.jsonl')).mtimeMs; // idle counts from the log, not the restart
+      } catch {
+        /* no log yet */
+      }
+      if (!(t.runner === 'google' && t.team && t.googleResult)) this.armWatchers(t, (t.launched ?? t.started) + t.minutes * 60_000 - Date.now());
+      this.watch(t);
+      this.stopGoogleAfterResult(t);
+      // The old host may have exited between saving a proactive stop and killing its runner.
+      if (t.quota?.proactive) this.kill(t);
+    } else {
+      log(`agent task ${t.id}: re-attached after a restart — it finished while the window was away`);
+      void this.endRun(t, null);
+    }
+    this.save(t);
   }
 
   /**
@@ -1530,7 +1943,7 @@ export class AgentTasks implements vscode.Disposable {
       }
       const keep = this.neededByQueued();
       for (const name of fs.readdirSync(this.root())) {
-        if (name === 'plans') continue;
+        if (name === 'plans' || name === 'hosts') continue;
         const dir = path.join(this.root(), name);
         const j = this.readState(dir);
         const ageFrom = typeof j?.launched === 'number' ? j.launched : fs.statSync(dir).mtimeMs;
@@ -1610,6 +2023,12 @@ export class AgentTasks implements vscode.Disposable {
       .map((t) => ({ id: t.id, worker: t.worker, status: t.status, waitUntil: t.waitUntil, waitReason: t.waitReason, task: t.task, started: t.started, files: t.files?.length ?? 0, applied: Boolean(t.applied), team: Boolean(t.team) }));
   }
 
+  /** Only the task identified by its consulting connection may supply image files. */
+  consultImageScope(id: string): { root: string; allowedRoots: string[] } | undefined {
+    const t = this.tasks.get(id);
+    return t?.status === 'running' ? { root: t.worktree, allowedRoots: [t.worktree, t.dir] } : undefined;
+  }
+
   /**
    * list_tasks: this window's tasks on at most 30 lines — running/queued first
    * (oldest first), then finished newest first — so a lead that lost track of
@@ -1628,10 +2047,10 @@ export class AgentTasks implements vscode.Disposable {
         const ago = Math.max(0, Math.round((Date.now() - (t.launched ?? t.started)) / 60_000));
         const ended = t.status !== 'running' && t.status !== 'queued';
         const applied = ended && t.files?.length ? (t.applied ? ' · applied' : ' · not applied') : '';
-        return `${t.id} · ${t.worker}${t.team ? ' · team' : ''} · ${t.handoffPending ? 'running' : this.waiting(t) || t.status}${t.phase ? ` · ${t.phase}` : ''}${this.handoffLabel(t)} · started ${ago} min ago · ${t.turns} ${steps} · ${t.files?.length ?? 0} files${applied} — "${t.task.slice(0, 80).replace(/\s+/g, ' ')}"`;
+        return `${t.id} · ${t.worker}${t.team ? ' · team' : ''} · ${this.pendingOutcome(t) ? 'running' : this.waiting(t) || t.status}${t.phase ? ` · ${t.phase}` : ''}${this.handoffLabel(t)}${this.managedBy(t.id)} · started ${ago} min ago · ${t.turns} ${steps} · ${t.files?.length ?? 0} files${applied} — "${t.task.slice(0, 80).replace(/\s+/g, ' ')}"`;
       });
     if (!rows.length && !this.plans.size) return filter ? `No ${filter} tasks in this window.` : 'No tasks in this window yet — start_task begins one.';
-    const plans = this.plansList().map((p) => `${p.id} · ${p.title} · ${p.done}/${p.total} steps · ${p.status}${p.applied ? ' · applied' : ''}`);
+    const plans = this.plansList().map((p) => `${p.id} · ${p.title} · ${p.done}/${p.total} steps · ${p.status}${this.managedBy(p.id)}${p.applied ? ' · applied' : ''}`);
     return [...plans, ...rows].join('\n') + '\n(running: call wait_task; finished and not applied: review with wait_task, then apply_task_changes)';
   }
 
@@ -1645,7 +2064,7 @@ export class AgentTasks implements vscode.Disposable {
     const out: string[] = [
       `# Agent task ${t.id} · ${t.worker}`,
       [
-        `**Status:** ${t.handoffPending ? 'running' : this.waiting(t) || t.status}${t.phase ? ` · ${t.phase}` : ''}${t.applied ? ' (applied)' : ''}`,
+        `**Status:** ${this.pendingOutcome(t) ? 'running' : this.waiting(t) || t.status}${t.phase ? ` · ${t.phase}` : ''}${t.applied ? ' (applied)' : ''}`,
         `**Started:** ${new Date(t.launched ?? t.started).toLocaleString()} · ${secs < 120 ? `${secs} s` : `${Math.round(secs / 60)} min`}`,
         t.model ? `**Run by:** ${t.runner === 'google' ? 'Google AI (Antigravity, edit-only)' : t.runner === 'codex' ? 'Codex' : 'Claude Code'} on ${t.model}${t.effort ? `, effort ${t.effort}` : ''}${t.role ? ` · role ${t.role}` : ''}${t.team ? ' · team' : ''}` : '',
         `**Limits:** ${t.minutes} min, ${t.maxTurns} ${t.runner === 'codex' || t.runner === 'google' ? 'steps' : 'turns'}`,
@@ -1999,7 +2418,7 @@ export class AgentTasks implements vscode.Disposable {
       resolves: opts.resolves ?? predecessor?.resolves, planId: opts.planId ?? predecessor?.planId,
       planKey: opts.planKey ?? predecessor?.planKey, planKind: opts.planKind ?? predecessor?.planKind,
       overlay: opts.overlay, conflictNote: opts.conflictNote, conflictedFiles: opts.conflictedFiles ?? predecessor?.conflictedFiles,
-      status: 'queued', dir, repo, base: '', worktree: path.join(dir, 'worktree'),
+      status: 'queued', supervisor: process.pid, supervisorStarted: this.hostStarted, dir, repo, base: '', worktree: path.join(dir, 'worktree'),
       started: Date.now(), launched: null, turns: 0, toolUses: 0, written: new Set(), waiters: [],
       minutes: bound(opts.minutes, TASK_LIMITS.minutes), maxTurns: bound(opts.maxTurns, TASK_LIMITS.turns),
       waitUntil: opts.waitUntil, waitReason: opts.waitReason, resetWaits: opts.waitUntil ? 1 : 0, routeWorker: opts.routeWorker,
@@ -2047,6 +2466,8 @@ export class AgentTasks implements vscode.Disposable {
     if (opts.handedOffFrom && pred?.id === opts.handedOffFrom) {
       this.linkSuccessor(pred);
     }
+    // Cancellation may arrive while the continuation's base commit is being retained.
+    if (opts.handedOffFrom && predecessor?.cancelling) this.forwardCancelRequest(t, Date.now());
     log(`agent task ${id}: queued on ${worker}${after ? ` after ${after}` : ''}`);
     await this.promote();
     if (t.handoffNote) notes.push(t.handoffNote);
@@ -2069,7 +2490,9 @@ export class AgentTasks implements vscode.Disposable {
   }
 
   private async promoteQueued(): Promise<void> {
-    for (const t of [...this.tasks.values()].filter((x) => x.status === 'queued').sort((a, b) => a.started - b.started)) {
+    if (this.disposed) return;
+    for (const t of [...this.tasks.values()].filter((x) => x.status === 'queued' && !this.watchedTasks.has(x.id)).sort((a, b) => a.started - b.started)) {
+      if (this.honourCancelRequest(t)) continue;
       if (t.waitUntil && t.waitUntil > Date.now()) { this.armReset(t); continue; }
       if (t.waitUntil !== undefined) {
         t.waitUntil = undefined;
@@ -2202,16 +2625,16 @@ export class AgentTasks implements vscode.Disposable {
   private async launch(t: Task): Promise<void> {
     const spec = await this.spec(t.worker);
     if (!spec) throw new Error(`"${t.worker}" is no longer enabled for agent tasks.`);
+    if (t.status !== 'queued' || this.honourCancelRequest(t)) return;
     const config = path.join(t.dir, 'config');
     t.runner = spec.runner === 'google' && spec.google ? 'google' : spec.runner === 'codex' && spec.codex ? 'codex' : 'claude';
     t.model = spec.runModel;
     t.effort = clampEffort(t.explicitEffort ?? t.effort, spec.efforts) as Effort | undefined;
     await this.prepareWorktree(t);
-    // Workers can consult: the workers server with the restricted token (delegate, list_workers, provider_usage).
-    // Known limitation, accepted: a run re-adopted after a host restart may hold a consult connection whose
-    // URL/token (baked into its run config) belonged to the OLD host's server — the new host's server has a new
-    // port and token. Consults then fail inside the agent and it carries on; the lead replaces that separately.
-    let access = this.access?.();
+    if (t.status !== 'queued' || this.honourCancelRequest(t)) return;
+    // Each task's connection scopes image reads to its worktree and scratch. Tokens survive restarts;
+    // a changed server port can still leave a re-adopted run's consulting connection unavailable.
+    let access = this.access?.(t.id);
     if (t.runner === 'google') {
       const mcp = writeAgyMcpConfig(t.worktree, t.dir, path.join(__dirname, 'agyFiles.js'), access);
       t.agyHome = spec.google!.ctx.home;
@@ -2301,6 +2724,7 @@ export class AgentTasks implements vscode.Disposable {
     t.child = child;
     t.pid = child.pid;
     t.supervisor = process.pid;
+    t.supervisorStarted = this.hostStarted;
     child.unref(); // the run must outlive this host
     child.on('error', (err) => {
       t.error = err.message;
@@ -2385,6 +2809,7 @@ export class AgentTasks implements vscode.Disposable {
 
   /** Reads whatever new bytes landed in log.jsonl and feeds complete lines to the event handlers. */
   private pump(t: Task): void {
+    this.honourCancelRequest(t);
     const tail = t.tail;
     if (!tail) return;
     let size = 0;
@@ -2425,6 +2850,8 @@ export class AgentTasks implements vscode.Disposable {
   }
 
   private stopWatchers(t: Task): void {
+    if (t.cancelPoll) clearInterval(t.cancelPoll);
+    t.cancelPoll = undefined;
     if (t.resetTimer) clearTimeout(t.resetTimer);
     t.resetTimer = undefined;
     if (t.quotaWatch) clearTimeout(t.quotaWatch);
@@ -2588,6 +3015,7 @@ export class AgentTasks implements vscode.Disposable {
           t.child = child;
           t.pid = child.pid;
           t.supervisor = process.pid;
+          t.supervisorStarted = this.hostStarted;
           t.lastOutput = Date.now();
           child.unref();
           child.on('error', (err) => { t.error = err.message; this.save(t); });
@@ -3089,10 +3517,12 @@ export class AgentTasks implements vscode.Disposable {
     t.pid = undefined;
     t.child = undefined;
     t.supervisor = process.pid;
+    t.supervisorStarted = this.hostStarted;
     t.lastAction = `checking: ${config.command}`;
     t.checks = undefined;
     this.save(t);
     this.render();
+    this.watchCancelRequests(t);
     const started = Date.now();
     const round = this.lineCount(t, 'checks');
     try {
@@ -3100,7 +3530,7 @@ export class AgentTasks implements vscode.Disposable {
         id: t.id, repo: t.repo, result: t.result!, dir: t.dir,
         cacheRoot: path.join(workingRoot(), 'check-cache'),
         command: config.command, timeoutMs: config.minutes * 60_000, round,
-        cancelled: () => Boolean(t.cancelling),
+        cancelled: () => { this.honourCancelRequest(t); return Boolean(t.cancelling); },
         onSpawn: (child) => {
           t.child = child;
           t.pid = child.pid;
@@ -3120,6 +3550,8 @@ export class AgentTasks implements vscode.Disposable {
   }
 
   private async completeChecks(t: Task): Promise<void> {
+    if (t.cancelPoll) clearInterval(t.cancelPoll);
+    t.cancelPoll = undefined;
     t.phase = undefined;
     t.status = t.cancelling ? 'cancelled' : 'done';
     t.ended = Date.now();
@@ -3222,11 +3654,13 @@ export class AgentTasks implements vscode.Disposable {
     t.pid = undefined;
     t.child = undefined;
     t.supervisor = process.pid;
+    t.supervisorStarted = this.hostStarted;
     if (mode === 'fix' || t.reviewRounds?.length) t.reviewRounds = this.lineReviewRounds(t);
     t.lastAction = t.reviewRounds?.length ? `cross-review round ${t.reviewRounds.length + 1}` : 'cross-review';
     t.review = { mode, ms: 0, at: Date.now() };
     this.save(t);
     this.render();
+    this.watchCancelRequests(t);
     const started = Date.now();
     let review: TaskReview | undefined;
     try {
@@ -3248,6 +3682,9 @@ export class AgentTasks implements vscode.Disposable {
       }
     } catch (err) {
       review = { mode, error: (err as Error).message, ms: Date.now() - started, at: Date.now() };
+    } finally {
+      if (t.cancelPoll) clearInterval(t.cancelPoll);
+      t.cancelPoll = undefined;
     }
     // Cancelling releases waiters immediately; the consultation may finish in the background.
     if (t.cancelling) return;
@@ -3332,15 +3769,121 @@ export class AgentTasks implements vscode.Disposable {
     const p = this.plans.get(id);
     if (p) {
       if (this.planFinished(p) && !this.planTasks(p).some((t) => this.taskBusy(t))) return `Plan ${id} already ${p.status}.`;
-      p.status = 'cancelled'; p.ended = Date.now(); this.savePlan(p);
-      const child = this.planCheckChildren.get(id);
-      if (child?.pid) killSession(child.pid, 'SIGKILL');
-      for (const t of this.planTasks(p)) if (this.taskBusy(t)) this.cancel(t.id);
-      return `Cancelled plan ${id}; its collected changes are kept.`;
+      const watch = this.watchedPlans.get(id);
+      if (watch) return this.requestHostCancel(id, this.planDir(p), watch);
+      return this.cancelPlanLocal(p);
     }
     const original = this.tasks.get(id);
     const t = original && this.latest(original);
     if (!t) return `No task ${id}.`;
+    const watch = this.watchedTasks.get(t.id);
+    if (watch && this.taskBusy(t)) {
+      return this.requestHostCancel(id, t.dir, watch);
+    }
+    return this.cancelLocal(t, id);
+  }
+
+  private requestHostCancel(id: string, dir: string, watch: HostWatch): string {
+    try {
+      this.writeCancelRequest(dir, Date.now());
+      watch.cancelAt ??= this.cancelRequestedAt({ dir });
+    } catch (err) { return `Could not request cancellation of ${id}: ${(err as Error).message}`; }
+    return `Cancelling ${id} (managed by another VS Code window's extension host, pid ${watch.supervisor}).`;
+  }
+
+  private writeCancelRequest(dir: string, at: number): void {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    try { fs.writeFileSync(path.join(dir, 'cancel-request'), String(at), { mode: 0o600, flag: 'wx' }); }
+    catch (err) { if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err; }
+  }
+
+  private forwardCancelRequest(t: Task, at: number): void {
+    const watch = this.watchedTasks.get(t.id);
+    if (watch) watch.cancelAt = Math.min(at, watch.cancelAt ?? at);
+    if (this.taskBusy(t)) {
+      this.writeCancelRequest(t.dir, at);
+      if (!watch) this.honourCancelRequest(t);
+    }
+  }
+
+  private cancelRequestedAt(t: { dir: string }): number | undefined {
+    try {
+      const text = fs.readFileSync(path.join(t.dir, 'cancel-request'), 'utf8').trim();
+      const at = Number(text);
+      return text && Number.isFinite(at) ? at : undefined;
+    } catch { return undefined; }
+  }
+
+  private removeCancelRequest(t: { dir: string }): void {
+    try { fs.unlinkSync(path.join(t.dir, 'cancel-request')); } catch { /* already consumed */ }
+  }
+
+  private honourCancelRequest(t: Task): boolean {
+    if (this.disposed || this.watchedTasks.has(t.id) || this.cancelRequestedAt(t) === undefined) return false;
+    this.removeCancelRequest(t); // cancel may pump the last log bytes again
+    if (!this.taskBusy(t)) return false;
+    if (t.status === 'running' || t.status === 'queued') {
+      t.error = 'stopped by the lead';
+      this.cancelLocal(t, t.id);
+    } else {
+      // A saved outcome may still be about to start checks, review or a continuation.
+      this.cancelledView(t);
+      this.save(t);
+      this.recordFinal(t);
+      this.render();
+      for (const wake of t.waiters.splice(0)) wake();
+      void this.promote();
+    }
+    if (t.handedOffTo) {
+      const next = this.tasks.get(t.handedOffTo);
+      if (next) this.cancel(next.id);
+    }
+    return true;
+  }
+
+  private cancelledView(t: Task): void {
+    t.status = 'cancelled'; t.cancelling = true; t.error = 'stopped by the lead'; t.ended ??= Date.now();
+    t.phase = undefined; t.outcomePending = false; t.handoffPending = false; t.checkFixPending = false; t.fixReason = undefined;
+  }
+
+  private cancelPlanLocal(p: Plan): string {
+    p.status = 'cancelled'; p.error = 'stopped by the lead'; p.ended = Date.now(); this.savePlan(p);
+    const pid = this.planCheckChildren.get(p.id)?.pid ?? p.checkPid;
+    if (pid) killSession(pid, 'SIGKILL');
+    for (const t of this.planTasks(p)) if (this.taskBusy(t)) this.cancel(t.id);
+    return `Cancelled plan ${p.id}; its collected changes are kept.`;
+  }
+
+  private honourPlanCancelRequest(p: Plan): boolean {
+    const request = { dir: this.planDir(p) };
+    if (this.disposed || this.watchedPlans.has(p.id) || this.cancelRequestedAt(request) === undefined) return false;
+    this.removeCancelRequest(request);
+    this.cancelPlanLocal(p);
+    return true;
+  }
+
+  /** Queued tasks, pending outcomes and plans may have no log tail or other periodic activity. */
+  private armCancelRequests(): void {
+    if (!this.cancelRequestTimer && !this.disposed) this.cancelRequestTimer = setInterval(() => {
+      try { this.pollCancelRequests(); } catch (err) { log(`agent tasks: cancellation poll failed — ${err}`); }
+    }, 1000);
+  }
+
+  private pollCancelRequests(): void {
+    if (this.disposed || this.restoring) return;
+    for (const p of this.plans.values()) if (!this.watchedPlans.has(p.id)) this.honourPlanCancelRequest(p);
+    for (const t of this.tasks.values()) if (t.status !== 'running' && this.taskBusy(t) && !this.watchedTasks.has(t.id)) this.honourCancelRequest(t);
+    if ([...this.plans.values()].some((p) => !this.watchedPlans.has(p.id) && !this.planFinished(p)) ||
+        [...this.tasks.values()].some((t) => !this.watchedTasks.has(t.id) && t.status !== 'running' && this.taskBusy(t))) return;
+    if (this.cancelRequestTimer) clearInterval(this.cancelRequestTimer);
+    this.cancelRequestTimer = undefined;
+  }
+
+  private watchCancelRequests(t: Task): void {
+    t.cancelPoll ??= setInterval(() => this.honourCancelRequest(t), 500);
+  }
+
+  private cancelLocal(t: Task, id: string): string {
     if (t.status === 'queued') {
       t.status = 'cancelled';
       t.ended = Date.now();
@@ -3353,7 +3896,7 @@ export class AgentTasks implements vscode.Disposable {
       return `Cancelled ${id} before it started.`;
     }
     if (t.status !== 'running') {
-      if (!t.handoffPending) return `Task ${id} already ${t.status}.`;
+      if (!this.taskBusy(t)) return `Task ${id} already ${t.status}.`;
       t.cancelling = true;
       this.save(t);
       return `Cancelled ${id}'s pending continuation; its changes so far are kept.`;
@@ -3362,6 +3905,8 @@ export class AgentTasks implements vscode.Disposable {
     t.cancelling = true;
     t.error ??= 'stopped by the lead';
     if (t.phase === 'reviewing') {
+      if (t.cancelPoll) clearInterval(t.cancelPoll);
+      t.cancelPoll = undefined;
       t.phase = undefined;
       t.review = undefined;
       t.status = 'cancelled';
@@ -3394,7 +3939,7 @@ export class AgentTasks implements vscode.Disposable {
     if (!t) return { text: this.unknownId(id), isError: true };
     const deadline = Date.now() + Math.min(Math.max(seconds, 1), 240) * 1000;
     let current = this.latest(t);
-    while (!distantReset({ status: current.status, ...this.resetWait(current) }) && (current.status === 'running' || current.status === 'queued' || current.handoffPending) && Date.now() < deadline) {
+    while (!distantReset({ status: current.status, ...this.resetWait(current) }) && (current.status === 'running' || current.status === 'queued' || this.pendingOutcome(current)) && Date.now() < deadline) {
       await new Promise<void>((resolve) => {
         const chain = this.waitChain(current);
         const wake = () => {
@@ -3413,9 +3958,9 @@ export class AgentTasks implements vscode.Disposable {
     if (current.status === 'queued' && this.resetWait(current).waitUntil) return this.taskResult(current, id);
     const line = this.handoffLine(t);
     if (line.length > 1) {
-      if (current.status === 'running' || current.status === 'queued' || current.handoffPending) {
+      if (current.status === 'running' || current.status === 'queued' || this.pendingOutcome(current)) {
         const checks = line.filter((part) => part.checks).map((part) => `${part.id} on ${part.worker}: ${this.checkReport(part)}`).join('\n\n');
-        return { text: `Task ${id} was handed off to ${current.id} on ${current.worker} (${current.phase ?? current.handoffNote ?? current.status}); still running — call wait_task("${id}") again now.` + (checks ? `\n\n${checks}` : '') };
+        return { text: `Task ${id} was handed off to ${current.id} on ${current.worker} (${current.phase ?? current.handoffNote ?? current.status})${this.managedBy(current.id)}; still running — call wait_task("${id}") again now.` + (checks ? `\n\n${checks}` : '') };
       }
       const header = line.slice(0, -1).map((part, i) => {
         const minutes = Math.round(((part.ended ?? Date.now()) - (part.launched ?? part.started)) / 60_000);
@@ -3435,11 +3980,11 @@ export class AgentTasks implements vscode.Disposable {
     const secs = Math.round(((t.ended ?? Date.now()) - (t.launched ?? t.started)) / 1000);
     if (t.status === 'queued') {
       const reset = this.resetWait(t);
-      if (reset.waitUntil) return { text: `Task ${id} is queued — waiting for a reset until ${resetTime(reset.waitUntil)}: ${reset.waitReason}. CPPO will re-route automatically. ${distantReset({ status: t.status, ...reset }) ? "You don't need to keep waiting." : 'Call wait_task again now and keep waiting.'}` };
-      return { text: `Task ${id} is queued${t.after ? ` — it starts when ${t.after} is done` : ' — waiting for a free slot'} — call wait_task again now.` };
+      if (reset.waitUntil) return { text: `Task ${id} is queued${this.managedBy(t.id)} — waiting for a reset until ${resetTime(reset.waitUntil)}: ${reset.waitReason}. CPPO will re-route automatically. ${distantReset({ status: t.status, ...reset }) ? "You don't need to keep waiting." : 'Call wait_task again now and keep waiting.'}` };
+      return { text: `Task ${id} is queued${this.managedBy(t.id)}${t.after ? ` — it starts when ${t.after} is done` : ' — waiting for a free slot'} — call wait_task again now.` };
     }
-    if (t.status === 'running' || t.handoffPending) {
-      return { text: `Task ${id} is still running${t.phase ? ` — ${t.phase}` : ''} (${secs} s, ${t.turns} ${t.runner === 'codex' || t.runner === 'google' ? 'steps' : 'turns'}, ${t.toolUses} tool calls; last: ${t.lastAction ?? '—'}). Still running — call wait_task again now; don't report to the user yet.` };
+    if (t.status === 'running' || this.pendingOutcome(t)) {
+      return { text: `Task ${id} is still running${this.managedBy(t.id)}${t.phase ? ` — ${t.phase}` : ''} (${secs} s, ${t.turns} ${t.runner === 'codex' || t.runner === 'google' ? 'steps' : 'turns'}, ${t.toolUses} tool calls; last: ${t.lastAction ?? '—'}). Still running — call wait_task again now; don't report to the user yet.` };
     }
     let diff = '';
     if (t.patchFile) {
@@ -3449,7 +3994,7 @@ export class AgentTasks implements vscode.Disposable {
     const stopped = t.status !== 'done' && Boolean(t.result);
     return {
       text: [
-        `Task ${t.id}: ${t.status}${t.error ? ` (${t.error})` : ''} — ${t.worker}, ${secs} s, ${t.turns} ${t.runner === 'codex' || t.runner === 'google' ? 'steps' : 'turns'}${t.costUsd !== undefined ? `, ~$${t.costUsd.toFixed(3)} by Claude Code's estimate` : ''}.` +
+        `Task ${t.id}: ${t.status}${this.managedBy(t.id)}${t.error ? ` (${t.error})` : ''} — ${t.worker}, ${secs} s, ${t.turns} ${t.runner === 'codex' || t.runner === 'google' ? 'steps' : 'turns'}${t.costUsd !== undefined ? `, ~$${t.costUsd.toFixed(3)} by Claude Code's estimate` : ''}.` +
           (t.after ? ` Built on ${t.after}.` : '') + (t.handoffNote ? ` ${t.handoffNote}.` : '') +
           (t.snapshotNote ? `\n${t.snapshotNote}` : ''),
         `\nWorker's report:\n${t.report ?? '(none)'}`,
@@ -3763,6 +4308,8 @@ export class AgentTasks implements vscode.Disposable {
   private planFinished(p: Plan): boolean { return ['done', 'failed', 'cancelled'].includes(p.status); }
 
   private savePlan(p: Plan): void {
+    if (this.watchedPlans.has(p.id)) return;
+    if (!this.planFinished(p)) this.armCancelRequests();
     fs.mkdirSync(this.planDir(p), { recursive: true, mode: 0o700 });
     const tmp = this.planFile(p.id) + `.${process.pid}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(p), { mode: 0o600 });
@@ -3775,18 +4322,26 @@ export class AgentTasks implements vscode.Disposable {
     try {
       for (const name of fs.readdirSync(path.join(this.root(), 'plans'))) {
         if (!/^p[a-z0-9]+\.json$/.test(name)) continue;
-        try {
-          const p = JSON.parse(fs.readFileSync(path.join(this.root(), 'plans', name), 'utf8')) as Plan;
-          if (!Array.isArray(p.steps) || !Array.isArray(p.taskIds) || !p.base || !p.repo || p.id + '.json' !== name) continue;
-          plans.push(p);
-        } catch { /* unfinished or unrelated record */ }
+        const p = this.readPlan(name.slice(0, -5));
+        if (p) plans.push(p);
       }
     } catch { /* no plans */ }
     return plans;
   }
 
+  private readPlan(id: string): Plan | undefined {
+    try {
+      const p = JSON.parse(fs.readFileSync(this.planFile(id), 'utf8')) as Plan;
+      if (Array.isArray(p.steps) && Array.isArray(p.taskIds) && p.base && p.repo && p.id === id) return p;
+    } catch { /* unfinished or unrelated record */ }
+    return undefined;
+  }
+
   private restorePlans(): void {
-    for (const p of this.savedPlans()) if (p.owner === this.owner) this.plans.set(p.id, p);
+    for (const p of this.savedPlans()) if (p.owner === this.owner) {
+      this.plans.set(p.id, p);
+      if (!this.planFinished(p)) this.watchPlan(p);
+    }
   }
 
   async startPlan(args: { title?: string; context?: string; steps: unknown; review?: boolean }): Promise<{ id: string }> {
@@ -3801,7 +4356,7 @@ export class AgentTasks implements vscode.Disposable {
     const mentioned = mentionedFiles(repo, [args.context, ...steps.flatMap((step) => [step.task, step.context])].filter(Boolean).join('\n'));
     const snap = await this.snapshot(repo, dir, mentioned, `refs/cppo/plans/${id}/base`);
     const p: Plan = { id, owner: this.owner, repo, title: args.title?.trim() || 'Agent plan', context: args.context,
-      steps, base: snap.commit, snapshotNote: snap.note, started: Date.now(), status: 'running', reviewEnabled: args.review !== false,
+      steps, base: snap.commit, snapshotNote: snap.note, started: Date.now(), status: 'running', supervisor: process.pid, supervisorStarted: this.hostStarted, reviewEnabled: args.review !== false,
       checkConfig: this.checkSettings(repo), fixRound: 0, notes: [snap.copied, snap.note].filter((note): note is string => !!note), taskIds: [] };
     this.plans.set(id, p);
     this.savePlan(p);
@@ -3864,8 +4419,12 @@ export class AgentTasks implements vscode.Disposable {
     return run;
   }
 
+  private pendingOutcome(t: Task): boolean {
+    return this.watchedTasks.has(t.id) ? !!t.checkFixPending || !!t.outcomePending : !!t.handoffPending;
+  }
+
   private taskBusy(t: Task): boolean {
-    return t.status === 'queued' || t.status === 'running' || !!t.handoffPending || !!t.checkFixPending || !!t.outcomePending;
+    return t.status === 'queued' || t.status === 'running' || this.pendingOutcome(t) || !!t.checkFixPending || !!t.outcomePending;
   }
 
   private newTaskId(): string { return `t${Date.now().toString(36)}${crypto.randomBytes(3).toString('hex')}`; }
@@ -3919,10 +4478,10 @@ export class AgentTasks implements vscode.Disposable {
 
   private async drivePlan(p: Plan, initialStart = false): Promise<void> {
     if (this.planFinished(p) || this.disposed || this.restoring || !this.starter) return;
-    if (p.supervisor && p.supervisor !== process.pid) {
-      try { process.kill(p.supervisor, 0); return; } catch { /* recover this window's plan */ }
-    }
+    if (this.hostAlive(this.planSupervisor(p))) { this.watchPlan(p); return; }
     p.supervisor = process.pid;
+    p.supervisorStarted = this.hostStarted;
+    if (this.honourPlanCancelRequest(p)) return;
     if (p.checkPid) { killSession(p.checkPid, 'SIGKILL'); p.checkPid = undefined; }
     this.syncPlan(p);
     // Launch in graph order; queued tasks use the ordinary slot and predecessor rules.
@@ -4135,7 +4694,7 @@ export class AgentTasks implements vscode.Disposable {
     else if (changes.worker) { step.worker = changes.worker; step.role = undefined; }
     for (const s of p.steps) if (reset.has(s.key)) { s.taskId = undefined; s.error = undefined; }
     p.status = 'running'; p.result = undefined; p.checks = undefined; p.review = undefined; p.workTask = undefined; p.workKind = undefined;
-    p.integrationTasks = []; p.conflictedFiles = undefined; p.fixRound = 0; p.ended = undefined; p.error = undefined; p.supervisor = undefined;
+    p.integrationTasks = []; p.conflictedFiles = undefined; p.fixRound = 0; p.ended = undefined; p.error = undefined; p.supervisor = undefined; p.supervisorStarted = undefined;
     p.reviewRounds = undefined;
     p.reviewWorker = undefined;
     p.notes.push(`Retrying ${key} and its dependents.`); this.savePlan(p);
@@ -4175,7 +4734,7 @@ export class AgentTasks implements vscode.Disposable {
       return `${step.key} — ${t ? t.worker : step.role ?? step.worker}:\n${clip(t ? t.report ?? '(none)' : '(not started)', 1500)}`;
     }).join('\n\n') : '';
     const review = this.reviewReport({ review: p.review, reviewRounds: p.reviewRounds });
-    return { text: `Plan ${id}: ${p.status}${p.applied ? ' (applied)' : ''} — ${p.title}${p.error ? '\n' + p.error : ''}\n${rows.join('\n')}` +
+    return { text: `Plan ${id}: ${p.status}${this.managedBy(id)}${p.applied ? ' (applied)' : ''} — ${p.title}${p.error ? '\n' + p.error : ''}\n${rows.join('\n')}` +
       (reports ? `\n\n${reports}` : '') + (p.notes.length ? `\n\nIntegration: ${p.notes.join('\n')}` : '') +
       (p.checks ? `\n\nChecks ${p.checks.passed ? 'passed' : 'failed'}: ${p.checks.command} (round ${p.checks.round})${p.checks.passed ? '' : '\n' + p.checks.tail}` : '') +
       (review ? '\n\n' + review : '') + (diff ? '\n\nCombined diff:\n' + diff : '') +
@@ -4245,23 +4804,35 @@ export class AgentTasks implements vscode.Disposable {
 
   dispose(): void {
     this.disposed = true;
+    if (this.hostHeartbeat) clearInterval(this.hostHeartbeat);
+    this.hostHeartbeat = undefined;
+    if (this.watchTimer) clearInterval(this.watchTimer);
+    this.watchTimer = undefined;
+    if (this.cancelRequestTimer) clearInterval(this.cancelRequestTimer);
+    this.cancelRequestTimer = undefined;
     for (const job of this.applyCheckJobs.values()) this.stopApplyCheck(job);
     for (const child of this.planCheckChildren.values()) if (child.pid) killSession(child.pid, 'SIGKILL');
     this.configWatch.dispose();
-    for (const p of this.plans.values()) if (!this.planFinished(p)) { p.supervisor = undefined; this.savePlan(p); }
+    for (const p of this.plans.values()) if (!this.watchedPlans.has(p.id) && !this.planFinished(p)) { p.supervisor = undefined; p.supervisorStarted = undefined; this.savePlan(p); }
     // The window is going away — its running tasks are NOT stopped. Each run is
     // detached with a hard wall of its own and its state is on disk: the next
     // host of this window re-adopts it (or collects its finished result), and
     // the lead can still wait_task/apply_task_changes it by id. Killing here is
     // exactly what used to throw an hour of work away on every reload.
     for (const t of this.tasks.values()) {
+      if (this.watchedTasks.has(t.id)) continue;
       this.stopWatchers(t);
-      if (t.status === 'running' || t.status === 'queued') {
-        t.supervisor = undefined; // no one is managing it until a host takes over
+      if (this.taskBusy(t)) {
+        t.supervisor = undefined; t.supervisorStarted = undefined; // no one is managing it until a host takes over
         t.child = undefined;
         this.save(t);
       }
     }
+    this.watchedTasks.clear();
+    this.watchedPlans.clear();
+    this.discoveredTasks.clear();
+    this.legacyIdle.clear();
     this.onDidChange.dispose();
+    try { fs.unlinkSync(this.hostFile()); } catch { /* already removed */ }
   }
 }

@@ -12,7 +12,7 @@ import { AccountWatcher } from './accountWatcher';
 import { HostState, takeRecoveryNotice } from './hostState';
 import { describeLogin, ProviderManager } from './providers';
 import { OrchestrationPanel } from './orchestration';
-import { DelegateServer } from './delegate';
+import { DelegateServer, reviewTimeoutMs } from './delegate';
 import { AgentTasks } from './agentTasks';
 import { Transcripts } from './transcripts';
 import { allWorkingDirs, windowWorkingDir, workingRoot } from './workdir';
@@ -231,6 +231,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     cmd('cppo.switchProvider', () => providers.switchInteractive()),
     cmd('cppo.addProvider', () => providers.addInteractive()),
     cmd('cppo.editProvider', () => providers.editInteractive()),
+    cmd('cppo.checkImageSupport', () => workers.checkImageSupport()),
     cmd('cppo.showAgentTasks', () => agentTasks.showInteractive()),
     cmd('cppo.editProjectBriefing', () => editProjectBriefing()),
     // The account hover links each task and worker to its transcripts.
@@ -319,7 +320,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   const agentTasks: AgentTasks = new AgentTasks(
     windowWorkingDir(context),
     (id) => providers.agentSpec(id),
-    (): { url: string; token: string } | undefined => workers.workerAccess(),
+    (taskId): { url: string; token: string } | undefined => workers.workerAccess(taskId),
     (worker: string, inTok: number, outTok: number): void => workers.usage.count(worker, 'task', inTok, outTok),
     {
       exhausted: (worker, until, why, scopes) => workers.exhausted(worker, until, why, scopes),
@@ -328,6 +329,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       pressure: (worker, scopes) => workers.pressure(worker, scopes),
       routeTask: (args) => workers.routeTask(args),
       reviewChange: (req) => workers.reviewChange(req),
+      reviewTimeoutMs: () => reviewTimeoutMs(providers.workers().length),
     }
   );
   const workers: DelegateServer = new DelegateServer(providers, () => providers.ownConfigDir(), agentTasks);
@@ -339,6 +341,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     await providers.adoptFromOldExtension().catch((err) => log(`adopting from Claude Parallel Accounts failed: ${(err as Error).message}`));
     await providers.sync();
     await workers.reconcile();
+    workers.startVisionChecks();
     void providers.promptMissingKeys();
     void providers.noticeSharedCodex();
     void providers.noticeSharedGoogle();

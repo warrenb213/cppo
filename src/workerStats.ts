@@ -156,7 +156,7 @@ export function scorecards(records: HistoryRecord[], { days = 30, now = Date.now
   const groups = new Map<string, { worker: string; role?: string; tasks: TaskRecord[]; consults: ConsultRecord[] }>();
   const seen = new Set<string>();
   for (const r of recent) {
-    if (r.kind === 'applied') continue;
+    if (r.kind === 'applied' || (r.kind === 'consult' && r.role === 'image-check')) continue;
     if (r.kind === 'task') { if (seen.has(r.id)) continue; seen.add(r.id); }
     for (const role of r.role ? [undefined, r.role] : [undefined]) {
       const key = JSON.stringify([r.worker, role]);

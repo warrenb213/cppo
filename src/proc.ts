@@ -15,6 +15,17 @@ import * as fs from 'fs';
 export const LIMIT_SNIPPET =
   'if command -v timeout >/dev/null 2>&1; then exec timeout -k 15 "$CPPO_LIMIT_S" "$0" "$@"; else exec "$0" "$@"; fi';
 
+/** Linux start ticks identify a process even after its pid has been reused. */
+export function processStarted(pid: number): number | undefined {
+  if (process.platform !== 'linux') return undefined;
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const end = stat.lastIndexOf(')');
+    const started = end >= 0 ? Number(stat.slice(end + 2).split(/\s+/)[19]) : NaN;
+    return Number.isFinite(started) ? started : undefined;
+  } catch { return undefined; }
+}
+
 /**
  * Pids in session `sid`, via /proc. A run's agent is spawned detached (its own
  * session), but `timeout` moves its command to a new process GROUP and a shell

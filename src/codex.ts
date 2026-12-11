@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import type { ConsultImage } from './consultImages';
 import { createInterface } from 'readline';
 import { execFile, spawn } from 'child_process';
 import { log } from './log';
@@ -476,15 +477,29 @@ export function callCodexWorker(
   task: string,
   context: string | undefined,
   timeoutMs: number,
-  effort?: string
+  effort?: string,
+  images: ConsultImage[] = []
 ): Promise<{ text: string; inputTokens?: number; outputTokens?: number; ms: number }> {
   const prompt = `${system}\n\n<task>\n${task}\n</task>${context ? `\n\n<context>\n${context}\n</context>` : ''}`;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cpa-codex-'));
+  let imageArgs: string[];
+  try {
+    imageArgs = images.flatMap((im, i) => {
+      const file = path.join(dir, `image-${i + 1}${path.extname(im.name)}`);
+      fs.writeFileSync(file, im.data, { mode: 0o600 });
+      // Bind each variadic image option so it cannot consume the stdin prompt marker.
+      return [`--image=${file}`];
+    });
+  } catch (err) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    return Promise.reject(err);
+  }
   const args = [
     'exec', '--json', '--ephemeral', '--skip-git-repo-check', '--ignore-user-config', '--ignore-rules',
     '--sandbox', 'read-only', '-m', model, '-C', dir,
     ...(effort ? ['-c', `model_reasoning_effort=${JSON.stringify(effort)}`] : []),
     ...ANSWER_ONLY_DISABLED.flatMap((f) => ['--disable', f]),
+    ...imageArgs,
     '-',
   ];
   const started = Date.now();
@@ -536,6 +551,12 @@ export function callCodexWorker(
       } else {
         resolve({ text, inputTokens: inTok, outputTokens: outTok, ms: Date.now() - started });
       }
+    });
+    child.stdin.on('error', (err: NodeJS.ErrnoException) => {
+      // An early exit can close stdin; let close report the CLI's reason for fallback.
+      if (err.code === 'EPIPE') return;
+      child.kill('SIGKILL');
+      reject(err);
     });
     child.stdin.end(prompt);
   });

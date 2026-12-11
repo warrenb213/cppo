@@ -187,7 +187,7 @@ export class OrchestrationPanel {
 function asWorker(o: ModelOffer): Worker {
   return {
     id: o.id, providerId: o.providerId, providerName: o.providerName, model: o.model, baseUrl: '', auth: 'bearer', note: o.note,
-    agent: o.can.agent, plan: o.plan, images: o.can.image, noShell: o.noShell, usageScope: o.usageScope, effort: o.effort, efforts: o.efforts,
+    agent: o.can.agent, plan: o.plan, images: o.can.image, can: { vision: o.can.vision }, visionSource: o.visionSource, noShell: o.noShell, usageScope: o.usageScope, effort: o.effort, efforts: o.efforts,
     ...(o.kind && { kind: o.kind }), ...(o.preset && { preset: o.preset }),
   };
 }
@@ -278,7 +278,11 @@ function renderActions() {
 function renderInventory() {
   const inv = document.getElementById('inventory');
   const acct = $('div', { class: 'card' }, $('b', {}, S.account.email || 'No signed-in account'), $('div', { class: 'muted' }, 'This window leads on: ' + S.account.login));
-  const caps = (o) => [['answer', 'answers'], ['agent', 'agent tasks'], ['image', 'images'], ['vision', 'sees images']].filter(([k]) => o.can[k]).map(([, t]) => $('span', { class: 'badge' }, t));
+  const caps = (o) => [
+    ...[['answer', 'answers'], ['agent', 'agent tasks'], ['image', 'images']].filter(([k]) => o.can[k]).map(([, t]) => $('span', { class: 'badge' }, t)),
+    o.can.vision ? $('span', { class: 'badge', title: 'Image support: ' + o.visionSource }, 'sees images · ' + o.visionSource)
+      : o.visionSource === 'unchecked' ? $('span', { class: 'muted' }, 'images not checked yet') : null,
+  ];
   const status = (o) => !o.enabled ? $('span', { class: 'muted' }, 'not enabled') : $('span', {}, o.agentEnabled ? 'worker + agent tasks' : 'worker');
   // The worker's own thinking level: direct calls and entries set to 'worker'.
   const level = (o) => o.effort ? $('span', { class: 'badge', title: "Its own thinking level — used when the lead names it, and by role entries set to “worker's level”. Change it under Edit or Remove a Provider → Workers" }, 'effort ' + o.effort) : null;
@@ -300,7 +304,7 @@ function renderRoles() {
   for (const def of S.catalog) {
     if (def.category !== cat) { cat = def.category; out.push($('h2', {}, cat)); }
     const role = P.roles.find((r) => r.id === def.id) || (P.roles.push({ id: def.id, chain: [] }), P.roles[P.roles.length - 1]);
-    const eligible = S.offers.filter((o) => o.can[def.kind === 'image' ? 'image' : def.kind]);
+    const eligible = S.offers.filter((o) => o.can[def.kind === 'image' ? 'image' : def.kind] && (def.id !== 'visual-review' || o.can.vision));
     const pending = (o) => !o.enabled || (def.kind !== 'answer' && !o.agentEnabled);
     const label = (o, adding = false) => o.id + (o.plan ? '' : ' (per token)') + (pending(o) ? (adding ? ' — enabled on save' : ' — not enabled: calls skip it until you Save (Save enables it)') : '');
     const rows = role.chain.map((e, i) => {
@@ -333,6 +337,7 @@ function renderRoles() {
     const serving = served.order.map((id, i) => { const o = S.offers.find((x) => x.id === id); return (o ? o.model : id.slice(id.indexOf('/') + 1)) + ' (' + served.levels[i] + ')' + (((S.stats[def.id] || {})[id] || '').includes('⚠ weak record') ? ' ⚠ weak record' : ''); });
     out.push($('div', { class: 'card role' + (role.off ? ' off' : '') },
       $('div', { class: 'row' }, $('b', {}, def.label), $('code', { class: 'muted' }, def.id), $('span', { class: 'badge' }, def.kind === 'answer' ? 'delegate' : def.kind === 'image' ? 'start_task · images' : 'start_task'),
+        def.id === 'visual-review' ? $('span', { class: 'badge' }, 'sees images') : null,
         $('span', { class: 'badge' }, custom.has(def.id) ? 'Custom' : 'Template'),
         custom.has(def.id) ? $('button', { class: 'secondary small', onclick: () => { role.chain = clone(S.base.roles.find((r) => r.id === def.id).chain); delete role.off; custom.delete(def.id); changed(); } }, 'Use template') : null,
         $('label', { class: 'row', style: 'margin-left:auto' }, $('input', { type: 'checkbox', checked: !role.off, onchange: (ev) => { if (ev.target.checked) delete role.off; else role.off = true; changed(def.id); } }), 'on')),

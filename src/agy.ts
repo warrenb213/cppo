@@ -4,6 +4,7 @@ import * as path from 'path';
 import { createInterface } from 'readline';
 import { execFile, spawn } from 'child_process';
 import type { UsageEntry, UsageWindow } from './usage';
+import { ConsultImage, imageUserMessage } from './consultImages';
 
 /**
  * Google AI workers through Antigravity's own CLI (agy 1.4.x). Only agy uses
@@ -138,10 +139,10 @@ export function agySignInCommand(ctx: AgyContext): string {
 type RunResult = { stdout: string; stderr: string; code: number | null; timedOut: boolean };
 
 /** Every headless run has a deadline and owns a process group, including shell tool descendants. */
-async function run(ctx: AgyContext, args: string[], timeoutMs: number, cwd?: string): Promise<RunResult> {
+async function run(ctx: AgyContext, args: string[], timeoutMs: number, cwd?: string, input?: string): Promise<RunResult> {
   const env = await agyRunEnv(ctx);
   return new Promise((resolve, reject) => {
-    const child = spawn(ctx.bin, args, { cwd, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(ctx.bin, args, { cwd, env, detached: true, stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
     let timedOut = false;
@@ -155,10 +156,19 @@ async function run(ctx: AgyContext, args: string[], timeoutMs: number, cwd?: str
       // Keep this scheduled even if the parent exits first: a tool may ignore TERM.
       setTimeout(() => killGroup('SIGKILL'), 5_000);
     }, timeoutMs);
-    child.stdout.on('data', (d: Buffer) => (stdout += d.toString()));
-    child.stderr.on('data', (d: Buffer) => (stderr = (stderr + d.toString()).slice(-16_000)));
+    child.stdout!.on('data', (d: Buffer) => (stdout += d.toString()));
+    child.stderr!.on('data', (d: Buffer) => (stderr = (stderr + d.toString()).slice(-16_000)));
     child.on('error', (err) => { clearTimeout(timer); reject(err); });
     child.on('close', (code) => { clearTimeout(timer); resolve({ stdout, stderr, code, timedOut }); });
+    if (input !== undefined) {
+      child.stdin!.on('error', (err: NodeJS.ErrnoException) => {
+        // Preserve the CLI's diagnostic if it exits before consuming the images.
+        if (err.code === 'EPIPE') return;
+        killGroup('SIGKILL');
+        reject(err);
+      });
+      child.stdin!.end(input);
+    }
   });
 }
 
@@ -450,7 +460,7 @@ export function writeAgySettings(file: string, settings: object): void {
 /**
  * One consultation in an empty temporary directory, with shell and URL tools
  * denied. Callers must confirm agySignedIn first; this also checks defensively
- * because a signed-out prompt would start interactive OAuth. No prompt stdin.
+ * because a signed-out prompt would start interactive OAuth. Images use stdin.
  */
 export async function callAgyWorker(
   ctx: AgyContext,
@@ -460,7 +470,8 @@ export async function callAgyWorker(
   context: string | undefined,
   timeoutMs: number,
   effort?: string,
-  models?: AgyModel[]
+  models?: AgyModel[],
+  images: ConsultImage[] = []
 ): Promise<{ text: string; inputTokens?: number; outputTokens?: number; ms: number }> {
   if (!await agySignedIn(ctx)) throw new Error("Google AI isn't signed in");
   const family = models?.find((m) => m.id === model);
@@ -469,15 +480,21 @@ export async function callAgyWorker(
   const prompt = `${system}\n\n<task>\n${task}\n</task>${context ? `\n\n<context>\n${context}\n</context>` : ''}`;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cpa-agy-'));
   let settingsDir: string | undefined;
-  let files: AgyRunFiles | undefined;
+  let files: (AgyRunFiles & { input?: string }) | undefined;
   const started = Date.now();
   try {
-    files = agyPromptArgs(prompt);
+    files = images.length ? agyImageInput(prompt, images) : agyPromptArgs(prompt);
     settingsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cpa-agy-settings-'));
     const settingsFile = path.join(settingsDir, 'settings.json');
     writeAgySettings(settingsFile, agyConfinedSettings({ read: [dir, ...(files.spillDir ? [files.spillDir] : [])], write: [dir] }));
-    const r = await run(ctx, [...files.args, '--model', slug, '--output-format', 'json', '--settings', settingsFile, '--print-timeout', `${timeoutMs / 1000}s`], timeoutMs, dir);
-    const result = parseAgyLine(r.stdout);
+    const r = await run(ctx, [...files.args, '--model', slug, '--output-format', images.length ? 'stream-json' : 'json', '--settings', settingsFile, '--print-timeout', `${timeoutMs / 1000}s`], timeoutMs, dir, files.input);
+    let result = parseAgyLine(r.stdout);
+    if (images.length) {
+      for (const line of r.stdout.split(/\r?\n/)) {
+        const ev = parseAgyLine(line);
+        if (ev?.event === 'result') result = ev.result ?? ev;
+      }
+    }
     // A successful answer may itself discuss signing in; only diagnostics or
     // unstructured OAuth output indicate that the CLI entered its login flow.
     if (signInPrompt(r.stderr) || (!result?.status && signInPrompt(r.stdout))) throw new Error("Google AI isn't signed in");
@@ -500,6 +517,11 @@ export async function callAgyWorker(
     if (settingsDir) fs.rmSync(settingsDir, { recursive: true, force: true });
     fs.rmSync(dir, { recursive: true, force: true });
   }
+}
+
+/** Unverified: no vendored agy input schema; use Anthropic-style user/image blocks pending a live check. */
+export function agyImageInput(prompt: string, images: ConsultImage[]): AgyRunFiles & { input: string } {
+  return { args: ['-p=', '--input-format', 'stream-json'], input: imageUserMessage(prompt, images), cleanup() {} };
 }
 
 /** Check image generation once, on the cheapest available family, without touching the workspace. */

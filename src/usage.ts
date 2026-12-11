@@ -154,7 +154,7 @@ function until(ms: number): string {
 
 export class UsageBook {
   private readonly entries = new Map<string, UsageEntry>();
-  private readonly counts = new Map<string, { calls: number; tasks: number; inTok: number; outTok: number }>();
+  private readonly counts = new Map<string, { calls: number; tasks: number; inTok: number; outTok: number; images: number }>();
 
   set(provider: string, entry: UsageEntry): void {
     this.entries.set(provider, entry);
@@ -164,12 +164,13 @@ export class UsageBook {
     return this.entries.get(provider);
   }
 
-  count(workerId: string, kind: 'call' | 'task', inTok = 0, outTok = 0): void {
-    const c = this.counts.get(workerId) ?? { calls: 0, tasks: 0, inTok: 0, outTok: 0 };
+  count(workerId: string, kind: 'call' | 'task', inTok = 0, outTok = 0, images = 0): void {
+    const c = this.counts.get(workerId) ?? { calls: 0, tasks: 0, inTok: 0, outTok: 0, images: 0 };
     if (kind === 'call') c.calls++;
     else c.tasks++;
     c.inTok += inTok;
     c.outTok += outTok;
+    c.images += images;
     this.counts.set(workerId, c);
   }
 
@@ -192,7 +193,7 @@ export class UsageBook {
     if (this.counts.size > 0) {
       lines.push('This window so far:');
       for (const [w, c] of this.counts) {
-        lines.push(`  ${w}: ${c.calls} call${c.calls === 1 ? '' : 's'}, ${c.tasks} task${c.tasks === 1 ? '' : 's'}, ${c.inTok.toLocaleString('en-US')} in / ${c.outTok.toLocaleString('en-US')} out tokens`);
+        lines.push(`  ${w}: ${c.calls} call${c.calls === 1 ? '' : 's'}, ${c.tasks} task${c.tasks === 1 ? '' : 's'}, ${c.inTok.toLocaleString('en-US')} in / ${c.outTok.toLocaleString('en-US')} out tokens${c.images ? `, ${c.images} image${c.images === 1 ? '' : 's'}` : ''}`);
       }
     }
     return lines.join('\n') || 'No providers with workers.';

@@ -11,6 +11,7 @@ export interface TaskView {
   applied: boolean;
   waitUntil?: number;
   waitReason?: string;
+  managedBy?: number;
 }
 
 const TASK_ID = '[tp][a-z0-9]{9,}';
@@ -81,7 +82,7 @@ export function decideStop(o: { transcript: string; task: (id: string) => TaskVi
     .filter((t) => !distantReset(t));
   const running = tasks.filter((t) => t.status === 'running' || t.status === 'queued');
   if (running.length) {
-    const describe = (t: TaskView) => `${t.id.startsWith('p') ? 'Plan' : 'Agent task'} ${t.id}${t.id.startsWith('p') ? '' : ` on ${t.worker}`} is ${t.status === 'queued' ? 'queued' : 'still running'} (${t.minutes} min, ${t.turns} turns; last: ${t.lastAction ?? '—'}).`;
+    const describe = (t: TaskView) => `${t.id.startsWith('p') ? 'Plan' : 'Agent task'} ${t.id}${t.id.startsWith('p') ? '' : ` on ${t.worker}`} is ${t.status === 'queued' ? 'queued' : 'still running'} (${t.minutes} min, ${t.turns} turns; last: ${t.lastAction ?? '—'}${t.managedBy ? `; managed by another extension host (pid ${t.managedBy})` : ''}).`;
     return {
       block: true,
       reason: running.slice(0, 5).map(describe).join('\n') + (running.length > 5 ? `\n…and ${running.length - 5} more.` : '') +

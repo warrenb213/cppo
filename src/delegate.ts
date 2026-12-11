@@ -16,6 +16,8 @@ import { callCodexWorker, CodexContext, codexUsage } from './codex';
 import { asEffort, candidates, CATALOG, clampEffort, EFFORTS, Effort, effectivePolicy, roleDef, RolePolicy, resetWait, Skip, THINKING_BUDGET, workerWindows, worthFallingBack } from './roles';
 import { describeBriefing, prependConsultationBriefing } from './briefing';
 import { projectBriefing, workspaceRepoRoot } from './projectRepo';
+import { ConsultImage, ConsultImageInfo, imageContent, imageUserMessage, labelImages, MAX_IMAGES, readConsultImages } from './consultImages';
+import { visionAnswerMatches, visionProbe, visionRefusal, type VisionCheck, type VisionSource } from './vision';
 
 /**
  * Workers: other models the window's AI can consult — "Claude leads, others help".
@@ -69,6 +71,9 @@ export interface Worker {
   effort?: Effort;
   /** Codex or Google AI: the account can generate images (2D art). */
   images?: boolean;
+  /** Image input capability, distinct from image generation. */
+  can?: { vision: boolean };
+  visionSource?: VisionSource;
   /** Agent tasks on this worker can't run commands. */
   noShell?: boolean;
   /** Which group of the provider's usage windows applies to this model. */
@@ -92,6 +97,10 @@ export interface WorkerSource {
   /** This account's Claude Code directories and email — where Claude Code caches its plan usage. */
   claudeUsageDirs(): { dirs: string[]; email?: string };
   readonly onDidChange: vscode.EventEmitter<void>;
+  readonly onDidChangeVision: vscode.EventEmitter<void>;
+  visionScope(): string | undefined;
+  visionDue(workerId: string): boolean;
+  saveVisionCheck(workerId: string, update: { attemptedAt?: number; check?: VisionCheck }): Promise<void>;
 }
 
 export const LOGIN_PROVIDER = 'Anthropic login';
@@ -115,6 +124,11 @@ const MAX_CALLS = 100;
 export const MCP_CALL_TIMEOUT_MS = 295_000;
 const CALL_TIMEOUT_MS = 270_000;
 
+/** Upper bound for sequential reviewer calls, before collection time. */
+export function reviewTimeoutMs(workerCount: number): number {
+  return Math.max(1, workerCount) * CALL_TIMEOUT_MS;
+}
+
 const WORKER_SYSTEM =
   'You are a worker model consulted by another AI assistant (the lead), which is helping a user with ' +
   'software work. Use the supplied task, context and any project briefing to answer precisely and ' +
@@ -137,13 +151,15 @@ export async function callWorker(
   task: string,
   context: string | undefined,
   maxTokens: number,
-  effort?: Effort
+  effort?: Effort,
+  images: ConsultImage[] = []
 ): Promise<{ text: string; inputTokens?: number; outputTokens?: number; ms: number }> {
+  if (images.length && !w.can?.vision) throw new Error(visionRefusal(w));
   const url = `${w.baseUrl.replace(/\/+$/, '')}/v1/messages`;
   const headers: Record<string, string> = { 'content-type': 'application/json', 'anthropic-version': '2023-06-01' };
   if (w.auth === 'x-api-key') headers['x-api-key'] = key;
   else headers.authorization = `Bearer ${key}`;
-  const content = context ? `${task}\n\n<context>\n${context}\n</context>` : task;
+  const content = imageContent(context ? `${task}\n\n<context>\n${context}\n</context>` : task, images);
   const started = Date.now();
   type Reply = {
     content?: Array<{ type?: string; text?: string }>;
@@ -196,11 +212,14 @@ export function callLoginWorker(
   accountDir: string,
   task: string,
   context: string | undefined,
-  effort?: Effort
+  effort?: Effort,
+  images: ConsultImage[] = []
 ): Promise<{ text: string; inputTokens?: number; outputTokens?: number; ms: number; rateLimit?: Record<string, unknown> }> {
+  if (images.length && !w.can?.vision) return Promise.reject(new Error(visionRefusal(w)));
   const content = context ? `${task}\n\n<context>\n${context}\n</context>` : task;
   const args = [
-    '-p', content, '--model', w.model, '--system-prompt', WORKER_SYSTEM, '--tools', '',
+    ...(images.length ? ['-p', '--input-format', 'stream-json'] : ['-p', content]),
+    '--model', w.model, '--system-prompt', WORKER_SYSTEM, '--tools', '',
     ...(effort ? ['--effort', effort] : []),
     '--strict-mcp-config', '--no-session-persistence', '--output-format', 'stream-json', '--verbose',
     // Belt and braces: the official endpoint and no provider key, whatever settings are around.
@@ -214,7 +233,7 @@ export function callLoginWorker(
     const child = spawn(process.env.SHELL || '/bin/bash', claudeShellArgs(args), {
       cwd: accountDir,
       env,
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: [images.length ? 'pipe' : 'ignore', 'pipe', 'pipe'],
     });
     let buf = '';
     let err = '';
@@ -223,6 +242,16 @@ export function callLoginWorker(
     let rateLimit: Record<string, unknown> | undefined;
     let failed: string | undefined;
     const timer = setTimeout(() => child.kill('SIGKILL'), CALL_TIMEOUT_MS);
+    child.on('error', (err) => { clearTimeout(timer); reject(err); });
+    if (images.length) {
+      child.stdin!.on('error', (err: NodeJS.ErrnoException) => {
+        // Preserve the CLI's diagnostic if it exits before consuming the images.
+        if (err.code === 'EPIPE') return;
+        child.kill('SIGKILL');
+        reject(err);
+      });
+      child.stdin!.end(imageUserMessage(content, images));
+    }
     const onLine = (line: string) => {
       try {
         const ev = JSON.parse(line) as { type?: string; result?: string; is_error?: boolean; usage?: typeof usage; rate_limit_info?: Record<string, unknown> };
@@ -274,9 +303,33 @@ export interface Consult {
   role?: string;
   effort?: string;
   review?: true;
+  images?: ConsultImageInfo[];
+  imageCount?: number;
 }
 
 const KEEP_CONSULTS = 50;
+
+export interface VisionResult { worker: string; sees?: boolean; note?: string }
+
+/** Keep provider diagnostics out of probe logs, and never mistake an outage for lack of vision. */
+export function visionError(message: string): { sees?: false; note: string } {
+  if (quotaInfo(message) || worthFallingBack(message) || /network|socket|ENOTFOUND|EAI_AGAIN|ENETUNREACH|abort|sign[ -]?in|no key|no stored|isn't available|provider is blocked|no .+ on this host|limit of \d+ worker calls/i.test(message)) {
+    return { note: 'quota, connection or sign-in unavailable' };
+  }
+  // An explicit rejection of image input decides it, even when the message also names the model.
+  if (/(?:image|unsupported[ _-]?content)[^\n]{0,80}(?:not supported|unsupported|does not (?:accept|support)|doesn't (?:accept|support)|not allowed|invalid)|(?:not supported|does not (?:accept|support)|doesn't (?:accept|support)|invalid)[^\n]{0,80}(?:image|content)/i.test(message)) {
+    return { sees: false, note: 'image request rejected' };
+  }
+  // A retired model or rejected runner option says nothing about image input.
+  if (/(?:unknown|invalid|unrecognized|unsupported|retired|deprecated|missing)[ _-]+model|model[^\n]{0,80}(?:not[ _-]+found|does not exist|doesn't exist|no longer|not supported|not recognized|not (?:a )?valid|retired|deprecated|invalid|unknown)/i.test(message) ||
+    /\b(?:thinking(?:[_ -](?:budget|config))?|reasoning(?:[_ -]effort)?|effort|max[_ -]?(?:(?:completion|output)[_ -]?)?tokens?|budget[_ -]?tokens?|temperature|top_p|top_k)\b/i.test(message)) {
+    return { note: 'model or request parameter unavailable' };
+  }
+  if (/image|unsupported[ _-]?content/i.test(message)) return { sees: false, note: 'image request rejected' };
+  if (/(?:unknown|invalid|unrecognized|unexpected|unsupported)[ _-]+(?:parameter|argument|field)/i.test(message)) return { note: 'model or request parameter unavailable' };
+  if (/invalid[ _-]?request/i.test(message)) return { sees: false, note: 'image request rejected' };
+  return { note: 'worker check could not run' };
+}
 
 export class DelegateServer implements vscode.Disposable {
   readonly history = new WorkerHistory(workingRoot());
@@ -301,6 +354,11 @@ export class DelegateServer implements vscode.Disposable {
   /** The tool lists last announced, to notify only on a real change. */
   private lastTools = '';
   private readonly subscription: vscode.Disposable;
+  private readonly visionQueues = new Map<string, Promise<void>>();
+  private readonly visionPending = new Map<string, { run: Promise<VisionResult>; force: () => void }>();
+  private visionTimer: NodeJS.Timeout | undefined;
+  private visionStarted = false;
+  private disposed = false;
 
   /** `configDir`: this window's CLAUDE_CONFIG_DIR (its own working dir), or undefined when unbound. */
   constructor(
@@ -308,8 +366,27 @@ export class DelegateServer implements vscode.Disposable {
     private readonly configDir: () => string | undefined,
     private readonly agents?: AgentTasks
   ) {
-    this.subscription = source.onDidChange.event(() => void this.reconcile());
+    this.subscription = vscode.Disposable.from(
+      source.onDidChange.event(() => void this.reconcile()),
+      source.onDidChangeVision.event(() => { if (this.visionStarted) this.scheduleVisionChecks(); })
+    );
     agents?.setTaskStarter(async (args, opts) => (await this.startAgent(args, opts)).r);
+  }
+
+  /** Activation and provider edits only enqueue work; neither waits for a model. */
+  startVisionChecks(): void {
+    if (this.visionStarted || this.disposed) return;
+    this.visionStarted = true;
+    this.scheduleVisionChecks();
+    this.visionTimer = setInterval(() => this.scheduleVisionChecks(), 60 * 60_000);
+    this.visionTimer.unref();
+  }
+
+  private scheduleVisionChecks(): void {
+    if (this.disposed) return;
+    for (const w of this.source.workers()) {
+      if (this.source.visionDue(w.id)) void this.queueVisionCheck(w.id, true);
+    }
   }
 
   /** Server up and registered while any worker is enabled; down and unregistered otherwise. */
@@ -408,7 +485,12 @@ export class DelegateServer implements vscode.Disposable {
       res.end(body ? JSON.stringify(body) : undefined);
     };
     const lead = req.headers.authorization === `Bearer ${this.token}`;
-    if (!lead && req.headers.authorization !== `Bearer ${this.workerToken}`) return send(401, { error: 'unauthorized' });
+    const taskId = new URL(req.url ?? '/', 'http://localhost').searchParams.get('task_id') ?? undefined;
+    const taskToken = taskId ? this.taskToken(taskId) : undefined;
+    if (!lead && req.headers.authorization !== `Bearer ${this.workerToken}` &&
+      (!taskToken || req.headers.authorization !== `Bearer ${taskToken}`)) return send(401, { error: 'unauthorized' });
+    // A shared legacy token may still consult with text, but cannot claim a task's file access.
+    const agentTaskId = !lead && taskToken && req.headers.authorization === `Bearer ${taskToken}` ? taskId : undefined;
     if (req.method === 'GET' && String(req.headers.accept ?? '').includes('text/event-stream')) {
       // A session listening for notifications (tools/list_changed).
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
@@ -445,8 +527,9 @@ export class DelegateServer implements vscode.Disposable {
             'Other AI models (workers) the user enabled. `delegate` asks one a question (answers only). ' +
             'Where enabled, start_task runs one as an agent on a scratch worktree of the repo (Google AI: edit-only, no shell; Claude Code: auto mode; Codex: workspace-write sandbox) and returns a ' +
             'diff via wait_task; review it before apply_task_changes. Ask by `role` (list_roles: quick, ' +
-            'second-opinion, review, hard-reasoning, implement, test-and-fix, vector-art, 2d-art) so the user\'s ' +
+            'second-opinion, review, visual-review, hard-reasoning, implement, test-and-fix, vector-art, 2d-art) so the user\'s ' +
             'choice of model, effort and fallbacks applies. Check workers\' output before relying on it. ' +
+            'To check screenshots or renders, ask visual-review with images instead of reading them yourself; read an image yourself only when the answer is unclear or the decision is high-stakes. ' +
             "After start_task, keep working: call wait_task (it waits up to 4 minutes) until every task you started is done, then review each diff and apply or report it (a task queued for a plan reset more than 10 minutes away returns at once and needs no repeated waiting); don't end your turn while tasks you started are still running. " +
             'Configured project checks run before review and failures return to the worker for a fix; set checks: false to skip them for this task. In review fix mode, findings go back to the worker automatically. ' +
             'Use start_plan for up to 12 related steps with after keys; wait_plan follows integration, combined checks and review. Apply its plan id when ready. ' +
@@ -460,7 +543,7 @@ export class DelegateServer implements vscode.Disposable {
       case 'tools/call': {
         const name = String(msg.params?.name);
         if (!this.tools(lead).some((t) => t.name === name)) return reply({ content: [{ type: 'text', text: `Tool ${name} is not available here.` }], isError: true });
-        return reply(await this.call(name, (msg.params?.arguments ?? {}) as Json, lead ? 'lead' : 'agent'));
+        return reply(await this.call(name, (msg.params?.arguments ?? {}) as Json, lead ? 'lead' : 'agent', agentTaskId));
       }
       default:
         return fail(-32601, `unknown method ${msg.method}`);
@@ -468,8 +551,15 @@ export class DelegateServer implements vscode.Disposable {
   }
 
   /** Where agent runs reach this server, with the restricted token — while it is running. */
-  workerAccess(): { url: string; token: string } | undefined {
-    return this.server ? { url: `http://127.0.0.1:${this.port}/mcp`, token: this.workerToken } : undefined;
+  workerAccess(taskId?: string): { url: string; token: string } | undefined {
+    return this.server ? {
+      url: `http://127.0.0.1:${this.port}/mcp${taskId ? `?task_id=${encodeURIComponent(taskId)}` : ''}`,
+      token: taskId ? this.taskToken(taskId) : this.workerToken,
+    } : undefined;
+  }
+
+  private taskToken(taskId: string): string {
+    return crypto.createHmac('sha256', this.workerToken).update(taskId).digest('hex');
   }
 
   private tools(lead = true): Json[] {
@@ -494,6 +584,7 @@ export class DelegateServer implements vscode.Disposable {
         description:
           'Ask a worker model (another provider the user enabled) to do a focused task and return its answer. ' +
           'The worker sees `task`, `context`, and (when enabled) the short project briefing from .cppo/briefing.md — paste in everything else it needs (code, text, constraints). ' +
+          'To check screenshots or renders, ask visual-review with images and say what to judge; read an image yourself only when the answer is unclear or the decision is high-stakes. ' +
           'It cannot read files or run commands. What you send goes to that third-party provider: send only ' +
           "what the task needs, never secrets. Check the answer before relying on it. Up to " +
           `${MAX_CONTEXT_CHARS.toLocaleString('en-US')} characters of context.`,
@@ -504,11 +595,15 @@ export class DelegateServer implements vscode.Disposable {
             // would go stale when the user changes workers. list_workers is always current.
             role: {
               type: 'string',
-              description: 'The kind of work — quick, second-opinion, review, hard-reasoning (see list_roles). Preferred: the user chose who serves each.',
+              description: 'The kind of work — quick, second-opinion, review, visual-review, hard-reasoning (see list_roles). Preferred: the user chose who serves each.',
             },
             worker: { type: 'string', description: `A specific worker instead of a role — see list_workers (at session start: ${ids.join(', ')}).` },
             task: { type: 'string', description: 'What to do, stated completely.' },
             context: { type: 'string', description: 'The material to work on: code, text, notes.' },
+            images: {
+              type: 'array', items: { type: 'string' }, maxItems: MAX_IMAGES,
+              description: 'Image files to judge, labelled in order. Absolute paths or relative to the workspace repo root; agent callers use their own worktree or scratch. PNG, JPEG, WebP or GIF; 5 MB each, 20 MB total. Requires a worker that sees images.',
+            },
             max_tokens: {
               type: 'integer',
               minimum: 64,
@@ -713,7 +808,7 @@ export class DelegateServer implements vscode.Disposable {
     return this.usage.format([...new Set([LOGIN_PROVIDER, ...ws.map((w) => w.providerName)])]);
   }
 
-  private async call(name: string, args: Json, caller: 'lead' | 'agent' = 'lead'): Promise<Json> {
+  private async call(name: string, args: Json, caller: 'lead' | 'agent' = 'lead', agentTaskId?: string): Promise<Json> {
     const text = (t: string, isError = false) => ({ content: [{ type: 'text', text: t }], ...(isError && { isError: true }) });
     if (name === 'stop_check') {
       try {
@@ -734,7 +829,7 @@ export class DelegateServer implements vscode.Disposable {
     if (name === 'list_workers') {
       const ws = this.source.workers();
       const cards = this.scorecards();
-      return text(ws.map((w) => `- ${w.id}: ${w.note} (${w.providerName}, model ${w.model}${w.effort ? `, effort: ${w.effort}` : ''})${w.agent ? w.noShell ? ' — agent tasks: edit-only, no shell; the lead runs checks' : ' — agent tasks: edits and commands' : ''}\n  ${roleStatsLine(cards, w.id)}`).join('\n') || 'No workers are enabled.');
+      return text(ws.map((w) => `- ${w.id}: ${w.note} (${w.providerName}, model ${w.model}${w.effort ? `, effort: ${w.effort}` : ''})${w.can?.vision ? ` — sees images (${w.visionSource ?? 'name'})` : w.visionSource === 'unchecked' ? ' — images not checked yet' : ''}${w.agent ? w.noShell ? ' — agent tasks: edit-only, no shell; the lead runs checks' : ' — agent tasks: edits and commands' : ''}\n  ${roleStatsLine(cards, w.id)}`).join('\n') || 'No workers are enabled.');
     }
     if (name === 'provider_usage') return text(await this.usageReport());
     if (name === 'get_briefing') {
@@ -796,11 +891,21 @@ export class DelegateServer implements vscode.Disposable {
     const task = typeof args.task === 'string' ? args.task.trim() : '';
     const context = typeof args.context === 'string' ? args.context : undefined;
     if (!task) return text('`task` is required.', true);
-    if ((context?.length ?? 0) + task.length > MAX_CONTEXT_CHARS) {
-      return text(`Too much to send: ${(context?.length ?? 0) + task.length} characters (limit ${MAX_CONTEXT_CHARS}). Send only what the task needs.`, true);
+    let images: ConsultImage[] = [];
+    try {
+      if (args.images !== undefined && (!Array.isArray(args.images) || args.images.length)) {
+        const scope = caller === 'agent' && agentTaskId ? this.agents?.consultImageScope(agentTaskId) : undefined;
+        if (caller === 'agent' && !scope) return text('Images need a running task\'s own consultation connection and worktree or scratch paths. Start a new task if this run uses a legacy connection.', true);
+        const root = scope?.root ?? await workspaceRepoRoot().catch(() => undefined);
+        images = readConsultImages(args.images, root, scope?.allowedRoots);
+      }
+    } catch (err) { return text((err as Error).message, true); }
+    const promptTask = labelImages(task, images);
+    if ((context?.length ?? 0) + promptTask.length > MAX_CONTEXT_CHARS) {
+      return text(`Too much to send: ${(context?.length ?? 0) + promptTask.length} characters (limit ${MAX_CONTEXT_CHARS}). Send only what the task needs.`, true);
     }
     const maxTokens = Math.min(Math.max(Number(args.max_tokens) || DEFAULT_OUTPUT_TOKENS, 64), MAX_OUTPUT_TOKENS);
-    const routed = await this.route(args, 'answer');
+    const routed = await this.route(args, 'answer', images.length > 0);
     if ('error' in routed) return text(routed.error, true);
     const notes = routed.skipped.map((s) => `${s.worker} skipped: ${s.reason}`);
     for (let i = 0; i < routed.order.length; i++) {
@@ -810,7 +915,7 @@ export class DelegateServer implements vscode.Disposable {
         notes.push(`${w.id} skipped: ${blocked}`);
         continue;
       }
-      const r = await this.consultOnce(w, effort, task, context, maxTokens, caller, routed.role);
+      const r = await this.consultOnce(w, effort, task, context, maxTokens, caller, routed.role, undefined, images);
       if ('answer' in r) {
         const via = routed.role ? ` · role ${routed.role}${effort ? `, effort ${effort}` : ''}` : effort ? ` · effort ${effort}` : '';
         return text(`${r.answer || '(empty answer)'}\n\n— ${w.id}${via} · ${r.meta}${notes.length ? `\n(${notes.join('; ')})` : ''}`);
@@ -818,7 +923,8 @@ export class DelegateServer implements vscode.Disposable {
       notes.push(`${w.id} failed: ${r.error}`);
       const quota = quotaInfo(r.error);
       if (quota) await this.exhausted(w.id, quota.until, r.error);
-      if (!routed.role || i === routed.order.length - 1 || (!quota && !worthFallingBack(r.error))) {
+      // Image input differs per runner: any failure with images tries the next vision worker.
+      if (!routed.role || i === routed.order.length - 1 || (!quota && !worthFallingBack(r.error) && !images?.length)) {
         return text(`Worker ${w.id} failed: ${r.error}${notes.length > 1 ? `\n(${notes.slice(0, -1).join('; ')})` : ''}`, true);
       }
       log(`workers: role ${routed.role}: ${w.id} failed (${r.error.slice(0, 120)}), falling back to ${routed.order[i + 1].worker.id}`);
@@ -902,9 +1008,11 @@ export class DelegateServer implements vscode.Disposable {
    */
   private async route(
     args: Json,
-    kind: 'answer' | 'agent'
+    kind: 'answer' | 'agent',
+    needsVision = false
   ): Promise<{ order: Array<{ worker: Worker; effort?: Effort }>; skipped: Skip[]; role?: string; waitUntil?: number; waitReason?: string } | { error: string }> {
     const ws = this.source.workers();
+    const visionHelp = () => `Workers that can see images: ${ws.filter((w) => w.can?.vision).map((w) => w.id).join(', ') || 'none enabled'}. Try role "visual-review" (CPPO: Orchestration).`;
     const roleId = typeof args.role === 'string' && args.role.trim() ? args.role.trim() : undefined;
     if (!roleId) {
       const w = ws.find((x) => x.id === args.worker && (kind === 'answer' || x.agent));
@@ -912,6 +1020,7 @@ export class DelegateServer implements vscode.Disposable {
         const ids = ws.filter((x) => kind === 'answer' || x.agent).map((x) => x.id);
         return { error: `No ${kind === 'agent' ? 'agent-task ' : ''}worker "${String(args.worker ?? '')}". Pass \`role\` (see list_roles) or one of: ${ids.join(', ') || 'none'}.` };
       }
+      if (needsVision && !w.can?.vision) return { error: `${visionRefusal(w)} ${visionHelp()}` };
       // The usage report this decides on (cached five minutes): a fresh window has none yet.
       await this.refreshUsage(false, w.providerId).catch((err) => log(`workers: usage read for ${w.id} failed — ${(err as Error).message}`));
       const blocked = this.blocked(w.id);
@@ -943,7 +1052,8 @@ export class DelegateServer implements vscode.Disposable {
     }
     await this.refreshUsage();
     const unavailable = await this.unavailable(ws, false);
-    const r = candidates(this.policy(), roleId, ws, (p) => this.usage.get(p), (w) => unavailable.get(w.id) ?? this.blocked(w.id));
+    const r = candidates(this.policy(), roleId, ws, (p) => this.usage.get(p), (w) =>
+      needsVision && !w.can?.vision ? w.visionSource === 'unchecked' ? 'images not checked yet' : "can't see images" : unavailable.get(w.id) ?? this.blocked(w.id));
     if (!r) return { error: `Role "${roleId}" is turned off.` };
     if (r.order.length === 0) {
       if (kind === 'agent' && this.waitForPlans()) {
@@ -959,7 +1069,8 @@ export class DelegateServer implements vscode.Disposable {
             ? `: ${r.skipped.map((s) => `${s.worker} — ${s.reason}`).join('; ')}`
             : def.kind === 'answer'
               ? ' — no worker is enabled for it (CPPO: Orchestration, or Edit or Remove a Provider → Workers).'
-              : ` — no worker is enabled for agent tasks${def.kind === 'image' ? ' on a provider that generates images (Codex or Google AI)' : ''}: turn agent tasks on for one under Edit or Remove a Provider → Workers, or add one to the role in CPPO: Orchestration.`),
+              : ` — no worker is enabled for agent tasks${def.kind === 'image' ? ' on a provider that generates images (Codex or Google AI)' : ''}: turn agent tasks on for one under Edit or Remove a Provider → Workers, or add one to the role in CPPO: Orchestration.`) +
+          (needsVision || roleId === 'visual-review' ? ` ${visionHelp()}` : ''),
       };
     }
     return { ...r, role: roleId };
@@ -1044,6 +1155,90 @@ export class DelegateServer implements vscode.Disposable {
     return out;
   }
 
+  /** Explicit checks include catalog-known and overridden models; their routing rules still win. */
+  checkVision(workerId: string): Promise<VisionResult> {
+    return this.queueVisionCheck(workerId, false);
+  }
+
+  private queueVisionCheck(workerId: string, automatic: boolean): Promise<VisionResult> {
+    const scope = this.source.visionScope();
+    const w = this.source.workers().find((x) => x.id === workerId);
+    if (!w || !scope || this.disposed) return Promise.resolve({ worker: workerId, note: 'worker is not enabled' });
+    const key = JSON.stringify([scope, workerId, w.baseUrl]);
+    const pending = this.visionPending.get(key);
+    if (pending) {
+      if (!automatic) pending.force();
+      return pending.run;
+    }
+    const provider = `${scope}/${w.providerId}`;
+    const run = (this.visionQueues.get(provider) ?? Promise.resolve()).then(async (): Promise<VisionResult> => {
+      if (this.disposed || scope !== this.source.visionScope()) return { worker: workerId, note: 'account changed' };
+      if (this.source.workers().find((x) => x.id === workerId)?.baseUrl !== w.baseUrl) return { worker: workerId, note: 'provider changed' };
+      if (automatic && !this.source.visionDue(workerId)) return { worker: workerId, note: 'check is not due' };
+      return this.probeVision(workerId, scope);
+    }).catch(() => {
+      log(`workers: ${workerId} image check inconclusive: worker check could not run`);
+      return { worker: workerId, note: 'worker check could not run' };
+    }).then((result) => {
+      if (this.visionPending.get(key)?.run === run) this.visionPending.delete(key);
+      return result;
+    });
+    const tail = run.then(() => undefined);
+    this.visionQueues.set(provider, tail);
+    this.visionPending.set(key, { run, force: () => { automatic = false; } });
+    void tail.then(() => {
+      if (this.visionQueues.get(provider) === tail) this.visionQueues.delete(provider);
+    });
+    return run;
+  }
+
+  private async probeVision(workerId: string, scope: string): Promise<VisionResult> {
+    const w = this.source.workers().find((x) => x.id === workerId);
+    if (!w) return { worker: workerId, note: 'worker is not enabled' };
+    await this.source.saveVisionCheck(workerId, { attemptedAt: Date.now() });
+    await this.refreshUsage(false, w.providerId).catch(() => {
+      log(`workers: ${workerId} image check usage read failed`);
+    });
+    if (scope !== this.source.visionScope()) return { worker: workerId, note: 'account changed' };
+    if (this.source.workers().find((x) => x.id === workerId)?.baseUrl !== w.baseUrl) return { worker: workerId, note: 'provider changed' };
+    let result: VisionResult;
+    if (this.blocked(workerId)) {
+      result = { worker: workerId, note: 'provider is blocked' };
+    } else {
+      const { image, left, right } = visionProbe();
+      // Only the probe bypasses capability gating; it must exercise the real image runner.
+      const r = await this.consultOnce({ ...w, can: { vision: true } }, 'low',
+        'This image has two halves. Reply with exactly two words: the colour of the left half, then the colour of the right half (from: red, green, blue, yellow).',
+        undefined, 32, 'lead', 'image-check', undefined, [image]);
+      result = 'error' in r ? { worker: workerId, ...visionError(r.error) }
+        : visionAnswerMatches(r.answer, left, right) ? { worker: workerId, sees: true }
+        : { worker: workerId, sees: false, note: 'reply did not name both colours in order' };
+    }
+    if (scope !== this.source.visionScope()) return { worker: workerId, note: 'account changed' };
+    if (this.source.workers().find((x) => x.id === workerId)?.baseUrl !== w.baseUrl) return { worker: workerId, note: 'provider changed' };
+    if (result.sees !== undefined) {
+      await this.source.saveVisionCheck(workerId, { check: { sees: result.sees, at: Date.now(), ...(result.note && { note: result.note }) } });
+    }
+    log(`workers: ${workerId} ${result.sees === true ? 'sees images (tested)' : result.sees === false ? `doesn't see images: ${result.note}` : `image check inconclusive: ${result.note}`}`);
+    return result;
+  }
+
+  async checkImageSupport(): Promise<void> {
+    const workers = this.source.workers();
+    if (!workers.length) { void vscode.window.showInformationMessage('CPPO: no workers are enabled.'); return; }
+    const results = await Promise.all(workers.map((w) => this.checkVision(w.id)));
+    const current = this.source.workers();
+    const summary = results.map((r) => {
+      const w = current.find((x) => x.id === r.worker);
+      const setting = w?.visionSource === 'override' ? `set to ${w.can?.vision ? 'Always' : 'Never'}`
+        : w?.visionSource === 'catalog' ? `catalog says ${w.can?.vision ? 'sees images' : "doesn't see images"}` : undefined;
+      const tested = r.sees === true ? 'test passed' : r.sees === false ? `test failed (${r.note})` : `inconclusive (${r.note})`;
+      return `${r.worker}: ${setting ? `${tested}; ${setting}` : r.sees === true ? 'sees images (tested)' : r.sees === false ? `doesn't see images (${r.note})` : tested}`;
+    }).join('; ');
+    log(`workers: image checks — ${summary}`);
+    void vscode.window.showInformationMessage(`CPPO: ${summary}`);
+  }
+
   /** One consultation on one worker, with its bookkeeping (transcript, usage, log). */
   private async consultOnce(
     w: Worker,
@@ -1053,24 +1248,30 @@ export class DelegateServer implements vscode.Disposable {
     maxTokens: number,
     caller: 'lead' | 'agent',
     role?: string,
-    review?: true
+    review?: true,
+    images: ConsultImage[] = []
   ): Promise<{ answer: string; meta: string } | { error: string }> {
+    const visionScope = role === 'image-check' ? this.source.visionScope() : undefined;
     if (this.calls >= MAX_CALLS) return { error: `this window reached its limit of ${MAX_CALLS} worker calls; reload the window to reset it` };
+    if (images.length && !w.can?.vision) return { error: visionRefusal(w) };
+    const promptTask = labelImages(task, images);
     // Centralized here so delegate, worker consultations and cross-reviews all receive it.
     // Missing workspace/repo/files are normal for answer-only calls; the lead's context always wins the budget.
-    try {
-      const briefing = projectBriefing(await workspaceRepoRoot(), 'answer');
-      context = prependConsultationBriefing(context, task, briefing.text, MAX_CONTEXT_CHARS);
-    } catch { /* No project briefing in this window. */ }
+    if (role !== 'image-check') {
+      try {
+        const briefing = projectBriefing(await workspaceRepoRoot(), 'answer');
+        context = prependConsultationBriefing(context, promptTask, briefing.text, MAX_CONTEXT_CHARS);
+      } catch { /* No project briefing in this window. */ }
+    }
     let run: () => Promise<{ text: string; inputTokens?: number; outputTokens?: number; ms: number; rateLimit?: Record<string, unknown> }>;
     if (w.kind === 'login') {
       const dir = this.source.loginDir();
       if (!dir) return { error: "this window's account has no directory of its own to run Claude on" };
-      run = () => callLoginWorker(w, dir, task, context, effort);
+      run = () => callLoginWorker(w, dir, promptTask, context, effort, images);
     } else if (w.kind === 'codex') {
       const ctx = await this.source.codexContext(w.providerId);
       if (!ctx) return { error: `Codex isn't available for ${w.providerName}: no \`codex\` on this host, or no stored API key` };
-      run = () => callCodexWorker(ctx, w.model, WORKER_SYSTEM, task, context, CALL_TIMEOUT_MS, clampEffort(effort, w.efforts));
+      run = () => callCodexWorker(ctx, w.model, WORKER_SYSTEM, promptTask, context, CALL_TIMEOUT_MS, clampEffort(effort, w.efforts), images);
     } else if (w.kind === 'google') {
       if (!this.source.googleModels(w.providerId).some((m) => m.id === w.model)) {
         return { error: `${w.model} is unavailable — no longer offered by Google AI — pick a current model under Workers` };
@@ -1078,15 +1279,24 @@ export class DelegateServer implements vscode.Disposable {
       const ctx = await this.source.googleContext(w.providerId);
       if (!ctx) return { error: `Google AI isn't available for ${w.providerName}: no \`agy\` on this host` };
       if (!await this.googleSignedIn(w.providerId, ctx)) return { error: 'Google AI is not signed in' };
-      run = () => callAgyWorker(ctx, w.model, WORKER_SYSTEM, task, context, CALL_TIMEOUT_MS, clampEffort(effort, w.efforts), this.source.googleModels(w.providerId));
+      run = () => callAgyWorker(ctx, w.model, WORKER_SYSTEM, promptTask, context, CALL_TIMEOUT_MS, clampEffort(effort, w.efforts), this.source.googleModels(w.providerId), images);
     } else {
       const key = await this.source.keyFor(w.providerId);
       if (!key) return { error: `no key is stored for ${w.providerName}` };
-      run = () => callWorker(w, key, task, context, maxTokens, effort);
+      run = () => callWorker(w, key, promptTask, context, maxTokens, effort, images);
+    }
+    // Runner setup can await sign-in or keys while another call exhausts this plan.
+    if (role === 'image-check') {
+      if (this.disposed || !this.source.workers().some((x) => x.id === w.id)) return { error: 'worker is not enabled' };
+      if (visionScope !== this.source.visionScope()) return { error: 'account changed' };
+      if (this.source.workers().find((x) => x.id === w.id)?.baseUrl !== w.baseUrl) return { error: 'provider changed' };
+      if (this.blocked(w.id)) return { error: 'provider is blocked' };
     }
     this.calls++;
     const busy = vscode.window.setStatusBarMessage(`$(sync~spin) Worker ${w.id}…`);
-    const consult: Consult = { n: this.calls, worker: w.id, caller, at: Date.now(), task, context, role, effort, review };
+    const consult: Consult = { n: this.calls, worker: w.id, caller, at: Date.now(), task, context, role, effort, review,
+      ...(images.length && { images: images.map(({ name, size }) => ({ name, size })), imageCount: images.length }) };
+    const imageNote = images.length ? ` · ${images.length} image${images.length === 1 ? '' : 's'}` : '';
     this.consults.push(consult);
     if (this.consults.length > KEEP_CONSULTS) this.consults.shift();
     this.onDidConsult.fire(consult);
@@ -1097,9 +1307,9 @@ export class DelegateServer implements vscode.Disposable {
         const windows = fromRateLimitInfo(r.rateLimit);
         if (windows.length) this.usage.set(w.providerName, { windows, source: "Claude Code's rate-limit report", at: Date.now() });
       }
-      this.usage.count(w.id, 'call', r.inputTokens, r.outputTokens);
-      log(`workers: ${w.id} answered${caller === 'agent' ? ' an agent task' : ''}${role ? ` (role ${role})` : ''} in ${r.ms} ms (${r.inputTokens ?? '?'} in / ${r.outputTokens ?? '?'} out tokens)`);
-      return { answer: r.text, meta: `${r.ms} ms · ${r.inputTokens ?? '?'} in / ${r.outputTokens ?? '?'} out tokens` };
+      this.usage.count(w.id, 'call', r.inputTokens, r.outputTokens, images.length);
+      log(`workers: ${w.id} answered${caller === 'agent' ? ' an agent task' : ''}${role ? ` (role ${role})` : ''} in ${r.ms} ms (${r.inputTokens ?? '?'} in / ${r.outputTokens ?? '?'} out tokens)${imageNote}`);
+      return { answer: r.text, meta: `${r.ms} ms · ${r.inputTokens ?? '?'} in / ${r.outputTokens ?? '?'} out tokens${imageNote}` };
     } catch (err) {
       let message = (err as Error).message;
       if (w.kind === 'google' && /is not recognized as a known model|invalid model selection/i.test(message)) {
@@ -1109,12 +1319,12 @@ export class DelegateServer implements vscode.Disposable {
           const models = await this.source.refreshGoogleModels(w.providerId);
           message = `${reason} Models now available: ${models.map((m) => m.id).join(', ') || 'none'}. Pick a current model under Workers.`;
         } catch (refreshErr) {
-          log(`workers: ${w.id}: Google AI model refresh failed — ${(refreshErr as Error).message}`);
+          log(`workers: ${w.id}: Google AI model refresh failed — ${role === 'image-check' ? visionError((refreshErr as Error).message).note : (refreshErr as Error).message}`);
           message = `${reason} Could not refresh ${w.providerName}'s model list — use Refresh models under "Edit or Remove a Provider".`;
         }
       }
       consult.error = message;
-      log(`workers: ${w.id} failed — ${message}`);
+      log(`workers: ${w.id} failed${imageNote} — ${role === 'image-check' ? visionError(message).note : message}`);
       return { error: message };
     } finally {
       consult.ms ??= Date.now() - consult.at;
@@ -1304,6 +1514,8 @@ export class DelegateServer implements vscode.Disposable {
   }
 
   dispose(): void {
+    this.disposed = true;
+    if (this.visionTimer) clearInterval(this.visionTimer);
     this.subscription.dispose();
     this.onDidConsult.dispose();
     const dir = this.configDir();

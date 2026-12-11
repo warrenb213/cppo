@@ -124,6 +124,15 @@ export const CATALOG: RoleDef[] = [
     score: (w) => (m(w, workhorse) ? 8 : m(w, strongest) ? 7 : 2) + (w.kind === 'codex' ? 3 : 0) + (subscription(w) ? 2 : 0),
   },
   {
+    id: 'visual-review',
+    category: 'Answers',
+    label: 'Visual review',
+    kind: 'answer',
+    purpose: 'Look at screenshots, renders or diagrams and answer about them: compare images, spot artifacts, check a UI',
+    effort: 'medium',
+    score: (w) => !w.can?.vision ? 0 : (/gemini/i.test(w.model) ? 30 : w.kind === 'codex' ? 20 : /claude/i.test(w.model) || w.kind === 'login' ? 10 : 1) + (subscription(w) ? 2 : 0),
+  },
+  {
     id: 'hard-reasoning',
     category: 'Answers',
     label: 'Hard reasoning',
@@ -341,6 +350,10 @@ export function candidates(
   for (const e of role.chain) {
     const w = workers.find((x) => x.id === e.worker);
     if (!w) continue;
+    if (def.id === 'visual-review' && !w.can?.vision) {
+      skipped.push({ worker: e.worker, reason: w.visionSource === 'unchecked' ? 'images not checked yet' : "can't see images" });
+      continue;
+    }
     if (def.id === 'test-and-fix' && w.noShell) {
       skipped.push({ worker: e.worker, reason: "can't run commands (edit-only)" });
       continue;

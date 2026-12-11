@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import type { AgentTasks } from './agentTasks';
 import type { Consult, DelegateServer } from './delegate';
+import { imageSummary } from './consultImages';
 
 /**
  * Transcripts of what workers did in this window — agent task runs and
@@ -34,6 +35,7 @@ function renderConsult(c: Consult): string {
       `**Asked by:** ${c.caller === 'lead' ? 'the lead (this window\'s chat)' : 'an agent task'}`,
       `**When:** ${new Date(c.at).toLocaleString()}${c.ms !== undefined ? ` · ${(c.ms / 1000).toFixed(1)} s` : ''}`,
       c.inTok !== undefined ? `**Tokens:** ${c.inTok.toLocaleString('en-US')} in / ${(c.outTok ?? 0).toLocaleString('en-US')} out` : '',
+      c.images?.length ? `Images: ${imageSummary(c.images)}` : '',
     ].filter(Boolean).join('  \n'),
     '## Question',
     fence(c.task),

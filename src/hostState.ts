@@ -42,6 +42,8 @@ const KEYS = [
   'claudeProfiles.loginWorkers',
   /** The thinking level of each account's login workers (roles.ts Effort): email → model → level. */
   'claudeProfiles.loginWorkerEfforts',
+  /** Image input checks and overrides for each account's login workers. */
+  'claudeProfiles.loginVision',
   /** Set once this host's existing account stores were sorted into created vs adopted (accounts.ts). */
   'claudeProfiles.storesClassified',
   /** Roles and their fallback chains (roles.ts), by account email. */
