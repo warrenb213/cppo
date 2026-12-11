@@ -4,8 +4,10 @@ import * as path from 'path';
 import * as crypto from 'crypto';
 import { spawn, ChildProcess } from 'child_process';
 import { distantReset, type TaskView } from './handoff';
+import { compactDiff, diffPage, filterDiff, inlineDiff } from './taskDiff';
 import { workingRoot } from './workdir';
 import { WorkerHistory, taskRecord } from './workerStats';
+import { ReviewLessonHistory } from './reviewLessons';
 import { log } from './log';
 import { INTERNAL_CALL_TIMEOUT_MS, MCP_CALL_TIMEOUT_MS } from './delegate';
 import { claudeShellArgs } from './cli';
@@ -17,7 +19,7 @@ import { jsonLines, readMemberLog, saveMemberLog } from './memberLogs';
 import { killSession, LIMIT_SNIPPET, processStarted, sessionPids } from './proc';
 import { CheckResult, linkDependencies, runTaskChecks } from './taskChecks';
 import { BriefingSummary, briefingSummary, clipBriefing } from './briefing';
-import { projectBriefing, workspaceRepoRoot } from './projectRepo';
+import { projectBriefing, projectConfiguration, projectSetupHints, workspaceRepoRoot } from './projectRepo';
 import { planSteps, PlanStep } from './taskPlans';
 import { git, IDENTITY, retainCommit, deleteRefs, mergeTree, mergeCommits, treeCommit, conflictMarkers, requireMergeTree } from './taskGit';
 import { findingCounts, findingsAnswer, needsReviewFix, previousReviews, reviewFixPrompt, reviewHistory, type PreviousReviewRound, type ReviewMode, type ReviewRound, type TaskReview } from './reviewFix';
@@ -170,6 +172,8 @@ interface Plan {
   reviewRounds?: ReviewRound[];
   reviewWorker?: string;
   notes: string[]; error?: string; applied?: boolean; taskIds: string[];
+  deliveredAt?: number;
+  waiterSeenAt?: number;
   supervisor?: number; supervisorStarted?: number; checkPid?: number; integrationTasks?: string[]; conflictedFiles?: string[];
 }
 export type TaskStarter = (args: Record<string, unknown>, opts?: StartOptions) => Promise<{ id: string }>;
@@ -205,6 +209,8 @@ interface Task {
   /** Commit of the task's included changes on top of `base` — what a chained task starts from. */
   result?: string;
   status: Status;
+  deliveredAt?: number;
+  waiterSeenAt?: number;
   dir: string;
   repo: string;
   base: string;
@@ -352,7 +358,6 @@ export const TASK_LIMITS = {
 };
 const IDLE_MS = 45 * 60_000;
 const KEEP_DAYS = 7;
-const MAX_DIFF_IN_RESULT = 60_000;
 
 /**
  * Snapshot budgets. A repo's untracked content can be anything — one project
@@ -1016,6 +1021,7 @@ export class AgentTasks implements vscode.Disposable {
   private replaying = 0;
   private checksHintShown = false;
   private readonly history = new WorkerHistory(workingRoot());
+  private readonly lessonHistory = new ReviewLessonHistory(workingRoot());
   /** Raising the limit starts queued tasks at once. */
   private readonly configWatch = vscode.workspace.onDidChangeConfiguration((e) => {
     if (e.affectsConfiguration('cppo.agentTasks.maxRunning')) void this.promote();
@@ -1033,6 +1039,7 @@ export class AgentTasks implements vscode.Disposable {
   ) {
     this.startHostHeartbeat();
     try { this.history.backfill(this.root()); } catch (err) { log(`worker history: ${err}`); }
+    try { this.lessonHistory.backfill(this.root()); } catch { log('review lessons: could not import review history'); }
     this.restorePlans();
     this.restore();
     this.recovery = Promise.resolve().then(() => this.reconcileRestored())
@@ -1041,11 +1048,14 @@ export class AgentTasks implements vscode.Disposable {
     void this.prune().catch((err) => log(`agent tasks: pruning failed — ${err}`));
   }
 
+  private readonly activeWaiters = new Map<string, number>();
+
   view(id: string): TaskView | undefined {
     const p = this.plans.get(id);
-    if (p) return { id, worker: 'plan', status: this.planFinished(p) && !this.planTasks(p).some((t) => this.taskBusy(t)) ? p.status as Status : 'running',
+    if (p) return { id, worker: 'plan', status: this.planFinished(p) && !this.planRuns.has(id) && !this.planCheckChildren.has(id) && !this.planTasks(p).some((t) => this.taskBusy(t)) ? p.status as Status : 'running',
       minutes: Math.round(((p.ended ?? Date.now()) - p.started) / 60_000), turns: 0,
-      lastAction: p.status, files: 0, applied: !!p.applied, managedBy: this.watchedPlans.get(id)?.supervisor };
+      lastAction: p.status, files: 0, applied: !!p.applied, managedBy: this.watchedPlans.get(id)?.supervisor,
+      deliveredAt: p.deliveredAt, waiterSeenAt: p.waiterSeenAt, waiterActive: this.activeWaiters.has(id) };
     const original = this.tasks.get(id);
     const t = original && this.latest(original);
     if (!t) return undefined;
@@ -1055,7 +1065,104 @@ export class AgentTasks implements vscode.Disposable {
       ...this.resetWait(t),
       turns: t.turns, lastAction: t.lastAction, files: t.files?.length ?? 0, applied: Boolean(t.applied),
       managedBy: this.watchedTasks.get(t.id)?.supervisor,
+      deliveredAt: t.deliveredAt,
+      waiterSeenAt: Math.max(...this.continuationLine(t).map((part) => part.waiterSeenAt ?? 0)) || undefined,
+      waiterActive: this.continuationLine(t).some((part) => this.activeWaiters.has(part.id)),
     };
+  }
+
+  /** A live HTTP waiter lets the lead end its turn without losing the wake-up. */
+  beginWaiter(ids: string[]): () => void {
+    for (const id of ids) {
+      this.activeWaiters.set(id, (this.activeWaiters.get(id) ?? 0) + 1);
+      const p = this.plans.get(id);
+      if (p) p.waiterSeenAt = Date.now();
+      const t = this.tasks.get(id);
+      if (t) for (const part of this.continuationLine(t)) part.waiterSeenAt = Date.now();
+    }
+    return () => {
+      for (const id of ids) {
+        const count = (this.activeWaiters.get(id) ?? 1) - 1;
+        if (count) this.activeWaiters.set(id, count);
+        else this.activeWaiters.delete(id);
+      }
+    };
+  }
+
+  private terminal(id: string): boolean {
+    const view = this.view(id);
+    return !!view && view.status !== 'running' && view.status !== 'queued';
+  }
+
+  /** Receipts belong to the whole continuation line, including ids read separately. */
+  markDelivered(id: string): void {
+    if (!this.terminal(id)) return;
+    const now = Date.now();
+    const deliver = (t: Task) => {
+      t.deliveredAt = now;
+      if (this.watchedTasks.has(t.id)) this.saveReceipt(path.join(t.dir, 'task.json'), { deliveredAt: now });
+      else this.save(t);
+    };
+    const p = this.plans.get(id);
+    if (p) {
+      p.deliveredAt = now;
+      if (this.watchedPlans.has(id)) this.saveReceipt(this.planFile(id), { deliveredAt: now });
+      else this.savePlan(p);
+      for (const t of this.planTasks(p)) deliver(t);
+      return;
+    }
+    for (const part of this.continuationLine(this.tasks.get(id)!)) deliver(part);
+  }
+
+  /** A watcher must not overwrite a different host's progress just to record delivery. */
+  private saveReceipt(file: string, patch: { deliveredAt: number; applied?: boolean }): void {
+    try {
+      const state = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const tmp = `${file}.${process.pid}.receipt.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify({ ...state, ...patch }), { mode: 0o600 });
+      fs.renameSync(tmp, file);
+    } catch { /* keep the in-memory receipt if the other host is updating the record */ }
+  }
+
+  private mergedReceipt(saved: { ended?: number; deliveredAt?: number }, local?: number): number | undefined {
+    const receipt = Math.max(local ?? 0, saved.deliveredAt ?? 0);
+    // Retrying a plan clears ended; the previous run's receipt must stay cleared.
+    return saved.ended !== undefined && receipt >= saved.ended ? receipt : undefined;
+  }
+
+  async showDiff(id: string, paths?: string[], offset = 0, maxChars = 40_000): Promise<{ text: string; isError?: boolean }> {
+    const p = this.plans.get(id);
+    const original = this.tasks.get(id);
+    if (!p && !original) return { text: this.unknownId(id), isError: true };
+    const validPath = (p: string) => !!p && !path.posix.isAbsolute(p) && !path.win32.isAbsolute(p) && !p.split(/[\\/]/).includes('..');
+    if (paths?.some((p) => !validPath(p))) return { text: 'paths must be repo-relative file paths without "..".', isError: true };
+    if (!this.terminal(id)) return { text: `${p ? 'Plan' : 'Task'} ${id} is still running; wait for its collected changes first.` };
+    let diff = '';
+    if (p) {
+      if (p.result) diff = filterDiff(await git(p.repo, ['diff', '--binary', p.base, p.result]), paths);
+    } else {
+      const t = this.latest(original!);
+      const parts = this.chain(t);
+      if (parts.length > 1 && t.result && parts.every((part) => !!part.result) && !parts.every((part) => part.applied)) {
+        const target = { id, repo: t.repo, base: parts[0].base, result: t.result, parts };
+        const included = new Set(parts.filter((part) => part.applied).map((part) => part.id));
+        let combined: string | undefined;
+        try {
+          const base = await this.includedBase(target, included, `refs/cppo/tasks/${t.id}/show-diff`);
+          if (!base.conflicts.length) combined = filterDiff(await git(t.repo, ['diff', '--binary', base.commit, t.result]), paths);
+        } catch { /* Saved part patches remain readable if the combined tree is unavailable. */ }
+        diff = combined ?? this.partDiffs(parts, paths);
+      } else diff = this.partDiffs(this.continuationLine(original!), paths);
+    }
+    this.markDelivered(id);
+    return { text: diff.trim() ? diffPage(diff, offset, maxChars) : paths?.length ? `No changes in ${id} match those paths.` : `No file changes for ${id}.` };
+  }
+
+  private partDiffs(parts: Task[], paths?: string[]): string {
+    return parts.map((part) => {
+      const diff = part.patchFile ? filterDiff(fs.readFileSync(part.patchFile, 'utf8'), paths) : '';
+      return diff.trim() ? (parts.length > 1 ? `Task ${part.id} on ${part.worker}:\n` : '') + diff : '';
+    }).filter(Boolean).join('\n');
   }
 
   private root(): string {
@@ -1161,6 +1268,7 @@ export class AgentTasks implements vscode.Disposable {
       skipReview: t.skipReview, review: t.review, reviewRounds: t.reviewRounds, afterReview: t.afterReview, fixReason: t.fixReason,
       recorded: t.recorded, waitUntil: t.waitUntil, waitReason: t.waitReason, resetWaits: t.resetWaits, routeWorker: t.routeWorker,
       resetRoutePending: t.resetRoutePending, outcomePending: t.outcomePending,
+      deliveredAt: t.deliveredAt,
       cancelling: t.cancelling, applied: t.applied, report: t.report, files: t.files, stat: t.stat,
       sideEffects: t.sideEffects, patchFile: t.patchFile, costUsd: t.costUsd, inTok: t.inTok, outTok: t.outTok,
       turns: t.turns, toolUses: t.toolUses, lastText: t.lastText, lastAction: t.lastAction,
@@ -1185,6 +1293,7 @@ export class AgentTasks implements vscode.Disposable {
       const tmp = path.join(t.dir, `task.json.${process.pid}.tmp`);
       fs.writeFileSync(tmp, json, { mode: 0o600 });
       fs.renameSync(tmp, path.join(t.dir, 'task.json'));
+      this.lessonHistory.capture(t);
     } catch {
       /* best effort — the in-memory task and log.jsonl are the truth while it runs */
     }
@@ -1461,8 +1570,9 @@ export class AgentTasks implements vscode.Disposable {
         const saved = this.readPlan(id);
         const json = saved && JSON.stringify(saved);
         if (saved && saved.owner === this.owner) {
+          const deliveredAt = p.deliveredAt, waiterSeenAt = p.waiterSeenAt;
           for (const key of Object.keys(p)) delete (p as unknown as Record<string, unknown>)[key];
-          Object.assign(p, saved);
+          Object.assign(p, saved, { deliveredAt: this.mergedReceipt(saved, deliveredAt), waiterSeenAt });
           changed = json !== watch.json || changed;
           watch.json = json;
         }
@@ -1481,7 +1591,7 @@ export class AgentTasks implements vscode.Disposable {
           if (saved) {
             // Reapply durable state even after a local cancellation overlay; runtime handles stay ours.
             const { waiters, googleText, lastOutput, ...state } = saved;
-            Object.assign(t, state);
+            Object.assign(t, state, { deliveredAt: this.mergedReceipt(saved, t.deliveredAt) });
             changed = json !== watch.json || changed;
             watch.json = json;
           }
@@ -1615,6 +1725,7 @@ export class AgentTasks implements vscode.Disposable {
       started: started || Date.now(),
       launched,
       ended: typeof j.ended === 'number' ? j.ended : undefined,
+      deliveredAt: typeof j.deliveredAt === 'number' ? j.deliveredAt : undefined,
       pid: typeof j.pid === 'number' ? j.pid : undefined,
       supervisor: typeof j.supervisor === 'number' ? j.supervisor : undefined,
       supervisorStarted: typeof j.supervisorStarted === 'number' ? j.supervisorStarted : undefined,
@@ -2175,6 +2286,54 @@ export class AgentTasks implements vscode.Disposable {
 
   /** One snapshot at a time per repository: three tasks at once must not triple the work. */
   private readonly snapshotLocks = new Map<string, Promise<unknown>>();
+
+  private readonly setupChecks = new Set<ChildProcess>();
+
+  setupHints(id: string): string[] {
+    const task = this.tasks.get(id);
+    return task ? projectSetupHints(task.repo) : [];
+  }
+
+  /** Setup trials use the same snapshot, cache and runner as finished task results. */
+  async tryProjectChecks(repo: string, command: string, token: vscode.CancellationToken): Promise<CheckResult & { snapshotNote?: string }> {
+    if (!vscode.workspace.isTrusted) throw new Error('Project checks are unavailable in Restricted Mode.');
+    const root = path.join(workingRoot(), 'project-setup');
+    fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+    const dir = fs.mkdtempSync(path.join(root, 'checks-'));
+    const id = path.basename(dir);
+    const ref = `refs/cppo/setup/${id}`;
+    let child: ChildProcess | undefined;
+    const cancelled = () => token.isCancellationRequested || this.disposed;
+    const stop = () => { if (child?.pid) killSession(child.pid, 'SIGKILL'); };
+    const cancellation = token.onCancellationRequested(stop);
+    const started = Date.now();
+    try {
+      if (cancelled()) throw new Error('Project checks cancelled.');
+      const snapshot = await this.snapshot(repo, dir, [], `${ref}/base`);
+      const result = await runTaskChecks({
+        id, repo, result: snapshot.commit, dir, command, round: 0,
+        cacheRoot: path.join(workingRoot(), 'check-cache'),
+        timeoutMs: this.checkSettings(repo).minutes * 60_000, cancelled,
+        onSpawn: (spawned) => {
+          child = spawned;
+          this.setupChecks.add(spawned);
+          if (cancelled()) stop();
+        },
+      });
+      return { ...result, snapshotNote: snapshot.note };
+    } catch (err) {
+      return { command, passed: false, exitCode: null, timedOut: false, ms: Date.now() - started,
+        tail: (err as Error).message, error: (err as Error).message, round: 0 };
+    } finally {
+      cancellation.dispose();
+      if (child) this.setupChecks.delete(child);
+      try {
+        await this.removeRecordWorktrees(repo, dir);
+        await deleteRefs(repo, ref);
+        fs.rmSync(dir, { recursive: true, force: true });
+      } catch (err) { log(`project setup: check cleanup failed — ${(err as Error).message}`); }
+    }
+  }
 
   /**
    * HEAD + uncommitted changes, without touching the user's index: tracked
@@ -3460,7 +3619,7 @@ export class AgentTasks implements vscode.Disposable {
   }
 
   private checkSettings(repo: string): CheckConfig {
-    const cfg = vscode.workspace.getConfiguration('cppo', vscode.Uri.file(repo));
+    const cfg = projectConfiguration(repo);
     const bounded = (name: string, fallback: number, min: number, max: number) => {
       const value = cfg.get<number>(name, fallback);
       return Number.isFinite(value) ? Math.max(min, Math.min(max, Math.round(value))) : fallback;
@@ -3609,12 +3768,12 @@ export class AgentTasks implements vscode.Disposable {
   }
 
   private reviewMode(repo: string): ReviewMode {
-    const mode = vscode.workspace.getConfiguration('cppo', vscode.Uri.file(repo)).get<string>('agentTasks.review', 'off');
+    const mode = projectConfiguration(repo).get<string>('agentTasks.review', 'off');
     return mode === 'on' || mode === 'hold' || mode === 'fix' ? mode : 'off';
   }
 
   private reviewFixRounds(repo: string): number {
-    const value = vscode.workspace.getConfiguration('cppo', vscode.Uri.file(repo)).get<number>('agentTasks.reviewFixRounds', 2);
+    const value = projectConfiguration(repo).get<number>('agentTasks.reviewFixRounds', 2);
     return Number.isFinite(value) ? Math.max(1, Math.min(3, Math.round(value))) : 2;
   }
 
@@ -3766,6 +3925,10 @@ export class AgentTasks implements vscode.Disposable {
   }
 
   cancel(id: string): string {
+    return this.cancelTask(id);
+  }
+
+  private cancelTask(id: string): string {
     const p = this.plans.get(id);
     if (p) {
       if (this.planFinished(p) && !this.planTasks(p).some((t) => this.taskBusy(t))) return `Plan ${id} already ${p.status}.`;
@@ -3934,16 +4097,17 @@ export class AgentTasks implements vscode.Disposable {
   }
 
   /** Waits up to `seconds` for the task to end; then reports where it is. */
-  async wait(id: string, seconds: number): Promise<{ text: string; isError?: boolean }> {
+  async wait(id: string, seconds: number, signal?: AbortSignal, deliver = true): Promise<{ text: string; isError?: boolean }> {
     const t = this.tasks.get(id);
     if (!t) return { text: this.unknownId(id), isError: true };
     const deadline = Date.now() + Math.min(Math.max(seconds, 1), 240) * 1000;
     let current = this.latest(t);
-    while (!distantReset({ status: current.status, ...this.resetWait(current) }) && (current.status === 'running' || current.status === 'queued' || this.pendingOutcome(current)) && Date.now() < deadline) {
+    while (!distantReset({ status: current.status, ...this.resetWait(current) }) && (current.status === 'running' || current.status === 'queued' || this.pendingOutcome(current)) && !signal?.aborted && Date.now() < deadline) {
       await new Promise<void>((resolve) => {
         const chain = this.waitChain(current);
         const wake = () => {
           clearTimeout(timer);
+          signal?.removeEventListener('abort', wake);
           for (const part of chain) {
             const index = part.waiters.indexOf(wake);
             if (index >= 0) part.waiters.splice(index, 1);
@@ -3952,11 +4116,13 @@ export class AgentTasks implements vscode.Disposable {
         };
         const timer = setTimeout(wake, Math.max(1, deadline - Date.now()));
         for (const part of chain) part.waiters.push(wake);
+        signal?.addEventListener('abort', wake, { once: true });
       });
       current = this.latest(t);
     }
     if (current.status === 'queued' && this.resetWait(current).waitUntil) return this.taskResult(current, id);
-    const line = this.handoffLine(t);
+    if (deliver) this.markDelivered(id);
+    const line = this.continuationLine(t);
     if (line.length > 1) {
       if (current.status === 'running' || current.status === 'queued' || this.pendingOutcome(current)) {
         const checks = line.filter((part) => part.checks).map((part) => `${part.id} on ${part.worker}: ${this.checkReport(part)}`).join('\n\n');
@@ -3966,17 +4132,18 @@ export class AgentTasks implements vscode.Disposable {
         const minutes = Math.round(((part.ended ?? Date.now()) - (part.launched ?? part.started)) / 60_000);
         return `${part.id} on ${part.worker}: ${line[i + 1].lineReason === 'checks' ? 'checks failed' : line[i + 1].lineReason === 'review' ? 'review findings' : this.quotaDescription(part)} after ${minutes} min${part.quota?.until ? ` (resets ${resetTime(part.quota.until)})` : ''} → ${line[i + 1].id} on ${line[i + 1].worker}`;
       }).join('\n');
+      const includeDiff = inlineDiff(line.map((part) => part.patchFile ? fs.readFileSync(part.patchFile, 'utf8') : ''));
       return {
-        text: `Task ${id}: ${current.status} — continuation line.\n${header}\n\n` + line.map((part) => this.taskResult(part, id, true).text).join('\n\n') +
+        text: `Task ${id}: ${current.status} — continuation line.\n${header}\n\n` + line.map((part) => this.taskResult(part, id, true, includeDiff).text).join('\n\n') +
           `\n\n${this.reviewReport(current)}\n` +
-          `\nReview the diffs; if they should land, call apply_task_changes with task_id "${id}".`,
+          `\nReview the diffs (read them with show_diff before applying); if they should land, call apply_task_changes with task_id "${id}".`,
         isError: current.status === 'failed' && !current.result,
       };
     }
     return this.taskResult(t, id);
   }
 
-  private taskResult(t: Task, id: string, handedOff = false): { text: string; isError?: boolean } {
+  private taskResult(t: Task, id: string, handedOff = false, includeDiff?: boolean): { text: string; isError?: boolean } {
     const secs = Math.round(((t.ended ?? Date.now()) - (t.launched ?? t.started)) / 1000);
     if (t.status === 'queued') {
       const reset = this.resetWait(t);
@@ -3989,7 +4156,7 @@ export class AgentTasks implements vscode.Disposable {
     let diff = '';
     if (t.patchFile) {
       const full = fs.readFileSync(t.patchFile, 'utf-8');
-      diff = full.length > MAX_DIFF_IN_RESULT ? `${full.slice(0, MAX_DIFF_IN_RESULT)}\n… (truncated — full patch: ${t.patchFile})` : full;
+      diff = compactDiff(full, id, t.patchFile, includeDiff ?? inlineDiff([full]));
     }
     const stopped = t.status !== 'done' && Boolean(t.result);
     return {
@@ -4001,14 +4168,14 @@ export class AgentTasks implements vscode.Disposable {
         this.checkReport(t),
         this.checkHint(t),
         t.patchFile
-          ? `\nChanges (against ${t.after ? `the result of ${t.after}` : "HEAD + the user's uncommitted changes at start"}):\n${t.stat}\n\n${diff}`
+          ? `\nChanges (against ${t.after ? `the result of ${t.after}` : "HEAD + the user's uncommitted changes at start"}):\n${diff}`
           : '\nNo file changes.',
         t.sideEffects?.length
           ? `\nCreated by commands, NOT included (build output, caches…): ${t.sideEffects.slice(0, 20).join(', ')}${t.sideEffects.length > 20 ? ` and ${t.sideEffects.length - 20} more` : ''}.`
           : '',
         stopped && !t.report && t.lastText ? `\nIts last message before it was stopped:\n${t.lastText.slice(0, 3000)}` : '',
         !handedOff ? this.reviewReport(t) : '',
-        !handedOff && t.patchFile ? `\nReview the diff; if it should land, call apply_task_changes with task_id "${id}".` : '',
+        !handedOff && t.patchFile ? `\nReview the diff (read it with show_diff before applying); if it should land, call apply_task_changes with task_id "${id}".` : '',
         stopped && !handedOff
           ? `\nIt didn't finish, but its changes so far are kept: apply them, or continue with start_task and after: "${id}" ` +
             '(the follow-up starts from them and is told where this run stopped).'
@@ -4132,7 +4299,7 @@ export class AgentTasks implements vscode.Disposable {
       const p = this.plans.get(key);
       if (p) {
         if (p.status !== 'done' || this.planTasks(p).some((t) => this.taskBusy(t)) || !p.result) return { text: `Plan ${key} is ${p.status}; wait for it to finish first.`, isError: true };
-        if (p.applied) return { text: `Plan ${key} was already applied.`, isError: true };
+        if (p.applied) { this.markDelivered(key); return { text: `Plan ${key} was already applied.`, isError: true }; }
         targets.push({ id: key, repo: p.repo, base: p.base, result: p.result, parts: this.currentPlanTasks(p), plan: p });
         continue;
       }
@@ -4143,7 +4310,7 @@ export class AgentTasks implements vscode.Disposable {
       const active = parts.find((part) => part.status === 'running' || part.status === 'queued' || part.handoffPending || part.outcomePending);
       if (active) return { text: `Task ${active.id} is still running; wait for it to end first.`, isError: true };
       if (!t.result) return { text: `Task ${key} ${t.status} before it changed anything.`, isError: true };
-      if (t.applied) return { text: `Task ${key} was already applied.`, isError: true };
+      if (t.applied) { this.markDelivered(key); return { text: `Task ${key} was already applied.`, isError: true }; }
       const missing = parts.find((part) => !part.result);
       if (missing) return { text: `Task ${missing.id} has no collected result; it can't be applied.`, isError: true };
       targets.push({ id: key, repo: t.repo, base: parts[0].base, result: t.result, parts });
@@ -4257,7 +4424,12 @@ export class AgentTasks implements vscode.Disposable {
       }
     }
     this.markApplied(parts);
-    for (const target of targets) if (target.plan) { target.plan.applied = true; this.savePlan(target.plan); }
+    for (const key of ids) this.markDelivered(key);
+    for (const target of targets) if (target.plan) {
+      target.plan.applied = true;
+      if (this.watchedPlans.has(target.id)) this.saveReceipt(this.planFile(target.id), { deliveredAt: Date.now(), applied: true });
+      else this.savePlan(target.plan);
+    }
     this.render();
     if (!patch.trim()) return { text: `Nothing to apply: ${[...new Set([...ids, ...parts.map((part) => part.id)])].join(', ')} changed no files.${usedMerge ? ' Used a 3-way merge.' : ''}` };
     const files = (await git(repo, ['diff', '--name-only', usedMerge ? snapshot! : first.base, usedMerge ? result : first.result])).trim().split('\n').filter(Boolean);
@@ -4269,10 +4441,18 @@ export class AgentTasks implements vscode.Disposable {
     for (const part of parts) {
       if (seen.has(part.id)) continue;
       seen.add(part.id);
-      if (!part.applied) { part.applied = true; this.recordApplied(part); this.save(part); }
+      part.deliveredAt = Date.now();
+      if (!part.applied) { part.applied = true; this.recordApplied(part); }
+      if (this.watchedTasks.has(part.id)) this.saveReceipt(path.join(part.dir, 'task.json'), { deliveredAt: part.deliveredAt, applied: true });
+      else this.save(part);
       for (const id of part.resolves ?? []) {
         const p = this.plans.get(id);
-        if (p) { p.applied = true; this.savePlan(p); this.markApplied(this.currentPlanTasks(p), seen); }
+        if (p) {
+          p.applied = true; p.deliveredAt = Date.now();
+          if (this.watchedPlans.has(id)) this.saveReceipt(this.planFile(id), { deliveredAt: p.deliveredAt, applied: true });
+          else this.savePlan(p);
+          this.markApplied(this.currentPlanTasks(p), seen);
+        }
         const original = this.tasks.get(id);
         if (original) this.markApplied(this.chain(this.latest(original)), seen);
       }
@@ -4314,6 +4494,7 @@ export class AgentTasks implements vscode.Disposable {
     const tmp = this.planFile(p.id) + `.${process.pid}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(p), { mode: 0o600 });
     fs.renameSync(tmp, this.planFile(p.id));
+    try { this.lessonHistory.capture(p); } catch { log('review lessons: could not save plan review'); }
     this.onDidChange.fire();
   }
 
@@ -4695,6 +4876,7 @@ export class AgentTasks implements vscode.Disposable {
     for (const s of p.steps) if (reset.has(s.key)) { s.taskId = undefined; s.error = undefined; }
     p.status = 'running'; p.result = undefined; p.checks = undefined; p.review = undefined; p.workTask = undefined; p.workKind = undefined;
     p.integrationTasks = []; p.conflictedFiles = undefined; p.fixRound = 0; p.ended = undefined; p.error = undefined; p.supervisor = undefined; p.supervisorStarted = undefined;
+    p.deliveredAt = undefined;
     p.reviewRounds = undefined;
     p.reviewWorker = undefined;
     p.notes.push(`Retrying ${key} and its dependents.`); this.savePlan(p);
@@ -4708,16 +4890,19 @@ export class AgentTasks implements vscode.Disposable {
       total: p.steps.length, applied: !!p.applied }));
   }
 
-  async waitPlan(id: string, seconds: number): Promise<{ text: string; isError?: boolean }> {
+  async waitPlan(id: string, seconds: number, signal?: AbortSignal, deliver = true): Promise<{ text: string; isError?: boolean }> {
     const p = this.plans.get(id);
     if (!p) return { text: `No plan ${id}.`, isError: true };
     const deadline = Date.now() + Math.min(240, Math.max(1, seconds)) * 1000;
-    while ((!this.planFinished(p) || this.planRuns.has(id) || this.planCheckChildren.has(id) || this.planTasks(p).some((t) => this.taskBusy(t))) && Date.now() < deadline) {
+    while ((!this.planFinished(p) || this.planRuns.has(id) || this.planCheckChildren.has(id) || this.planTasks(p).some((t) => this.taskBusy(t))) && !signal?.aborted && Date.now() < deadline) {
       await new Promise<void>((resolve) => {
-        const sub = this.onDidChange.event(() => { clearTimeout(timer); sub.dispose(); resolve(); });
-        const timer = setTimeout(() => { sub.dispose(); resolve(); }, Math.min(1000, deadline - Date.now()));
+        const wake = () => { clearTimeout(timer); sub.dispose(); signal?.removeEventListener('abort', wake); resolve(); };
+        const sub = this.onDidChange.event(wake);
+        const timer = setTimeout(wake, Math.min(1000, deadline - Date.now()));
+        signal?.addEventListener('abort', wake, { once: true });
       });
     }
+    if (deliver) this.markDelivered(id);
     const rows = p.steps.map((step) => {
       const t = step.taskId && this.tasks.get(step.taskId);
       return `${step.key} · ${step.taskId ?? 'pending'} · ${t ? t.worker : step.role ?? step.worker} · ${step.error ? `failed: ${step.error}` : t ? t.phase ?? t.status : this.planFinished(p) ? 'cancelled' : 'pending'} · ${t ? t.files?.length ?? 0 : 0} files${t && t.checks ? ` · checks ${t.checks.passed ? 'passed' : 'failed'}` : ''}`;
@@ -4727,7 +4912,7 @@ export class AgentTasks implements vscode.Disposable {
       const full = await git(p.repo, ['diff', '--binary', p.base, p.result]);
       const file = path.join(this.planDir(p), 'changes.patch');
       fs.writeFileSync(file, full, { mode: 0o600 });
-      diff = full.length > MAX_DIFF_IN_RESULT ? `${full.slice(0, MAX_DIFF_IN_RESULT)}\n… (truncated — full patch: ${file})` : full;
+      diff = compactDiff(full, id, file);
     }
     const reports = this.planFinished(p) ? p.steps.map((step) => {
       const t = step.taskId && this.tasks.get(step.taskId);
@@ -4737,7 +4922,8 @@ export class AgentTasks implements vscode.Disposable {
     return { text: `Plan ${id}: ${p.status}${this.managedBy(id)}${p.applied ? ' (applied)' : ''} — ${p.title}${p.error ? '\n' + p.error : ''}\n${rows.join('\n')}` +
       (reports ? `\n\n${reports}` : '') + (p.notes.length ? `\n\nIntegration: ${p.notes.join('\n')}` : '') +
       (p.checks ? `\n\nChecks ${p.checks.passed ? 'passed' : 'failed'}: ${p.checks.command} (round ${p.checks.round})${p.checks.passed ? '' : '\n' + p.checks.tail}` : '') +
-      (review ? '\n\n' + review : '') + (diff ? '\n\nCombined diff:\n' + diff : '') +
+      (review ? '\n\n' + review : '') + (diff ? '\n\nCombined changes:\n' + diff : '') +
+      (diff && p.status === 'done' && !p.applied ? `\nReview the diffs (read them with show_diff before applying); if they should land, call apply_task_changes with task_id "${id}".` : '') +
       (!this.planFinished(p) ? `\nCall wait_plan with plan_id "${id}" again.` : ''), isError: p.status === 'failed' };
   }
 
@@ -4811,6 +4997,7 @@ export class AgentTasks implements vscode.Disposable {
     if (this.cancelRequestTimer) clearInterval(this.cancelRequestTimer);
     this.cancelRequestTimer = undefined;
     for (const job of this.applyCheckJobs.values()) this.stopApplyCheck(job);
+    for (const child of this.setupChecks) if (child.pid) killSession(child.pid, 'SIGKILL');
     for (const child of this.planCheckChildren.values()) if (child.pid) killSession(child.pid, 'SIGKILL');
     this.configWatch.dispose();
     for (const p of this.plans.values()) if (!this.watchedPlans.has(p.id) && !this.planFinished(p)) { p.supervisor = undefined; p.supervisorStarted = undefined; this.savePlan(p); }

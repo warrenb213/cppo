@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.33.0 — 2026-12-11
+
+- The lead can run `cppo-wait` in the background and keep working or end its turn. It wakes with task or plan results, reconnects after a window reload, and replaces repeated polling.
+- Task and plan results show file names and line counts. Diffs over 8 KB stay out of the reply; the lead reads them with `show_diff`, with file filters and pages, before applying. Delivered results are remembered across restarts so the Stop hook does not request them again.
+- **Set up a project.** Run *CPPO: Set Up This Project* to detect build and test commands, try one on a fresh copy of your current files, and save project checks and cross-review preferences in workspace settings. A worker can draft a shared project briefing for you to review and edit before saving.
+- New projects with workers enabled get a one-time setup invitation. Task starts point out missing checks and project briefings.
+- **Lessons from reviews.** *CPPO: Suggest Briefing Lessons* asks a second-opinion worker for lessons from problems that recur across separate changes in the last 30 days of this project's task and plan reviews; fix rounds and follow-ups of one change count once. The full text opens beside the picker; pick which lessons to add to `.cppo/briefing.md`. Unpicked ones stay hidden, and pressing Esc keeps the suggestions for next time without asking a worker again. CPPO offers a reminder after every ten new reviews. Dated lessons stay within 2 KB, with the oldest removed first.
+- `list_workers` shows this project's clean first-review rate before and since the first accepted lesson, with task counts. Compact review records last 30 days, independently of worktree cleanup; existing reviews still on disk are imported on upgrade.
+
 ## 1.32.1 — 2026-12-10
 
 - Large cross-reviews and image checks can take up to 10 minutes. Lead and agent consultations share 270 seconds across fallbacks to fit the tool limit.

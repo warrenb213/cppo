@@ -136,6 +136,27 @@ export class WorkerHistory {
 }
 
 export interface Rate { n: number; total: number; value?: number }
+export interface LessonReviewOutcome { repo: string; id: string; at: number; round: number; verdict: string }
+
+/** Count each change once, including first-round issues later fixed by a continuation. */
+export function lessonReviewRates(reviews: LessonReviewOutcome[], repo: string, firstAcceptedAt: number, now = Date.now()): { before: Rate; since: Rate } {
+  const first = new Map<string, LessonReviewOutcome>();
+  for (const r of reviews) {
+    if (r.repo !== repo || r.at > now || r.round !== 1) continue;
+    if (!first.has(r.id) || r.at < first.get(r.id)!.at) first.set(r.id, r);
+  }
+  const reviewed = [...first.values()].filter((r) => r.verdict === 'clean' || r.verdict === 'issues');
+  const before = reviewed.filter((r) => r.at < firstAcceptedAt);
+  const since = reviewed.filter((r) => r.at >= firstAcceptedAt);
+  return { before: rate(before.filter((r) => r.verdict === 'clean').length, before.length),
+    since: rate(since.filter((r) => r.verdict === 'clean').length, since.length) };
+}
+
+export function lessonReviewLine(rates: { before: Rate; since: Rate }): string {
+  const percent = (r: Rate) => r.value === undefined ? '—' : `${Math.round(r.value * 100)}%`;
+  return `Review clean first try: ${percent(rates.before)} before lessons (${rates.before.total} tasks), ${percent(rates.since)} since (${rates.since.total} tasks)`;
+}
+
 export interface Scorecard {
   worker: string; role?: string; tasks: number; done: Rate; applied: Rate; checksFirst: Rate; checksEventual: Rate; reviewClean: Rate; reviewAfterFixes: Rate;
   medianMinutes?: number; medianTokens?: number; quotaHits: number; handoffs: number; lastUsed: number;

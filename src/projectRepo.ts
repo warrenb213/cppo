@@ -6,8 +6,8 @@ import { Briefing, BriefingRunner, buildBriefing, readRecentTasks, repoFile } fr
 import { workingRoot } from './workdir';
 
 /** Shared by agent tasks, consultations and the briefing editor: the first folder's git top level. */
-export async function workspaceRepoRoot(): Promise<string> {
-  const folder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+export async function workspaceRepoRoot(workspaceFolder = vscode.workspace.workspaceFolders?.[0]): Promise<string> {
+  const folder = workspaceFolder?.uri.fsPath;
   if (!folder) throw new Error('This window has no folder open.');
   return new Promise((resolve, reject) => {
     execFile('git', ['rev-parse', '--show-toplevel'], { cwd: folder, timeout: 30_000 }, (err, stdout) => {
@@ -17,9 +17,30 @@ export async function workspaceRepoRoot(): Promise<string> {
   });
 }
 
+/** A folder opened below the git root still owns that repo's workspace settings. */
+export function projectConfiguration(repo: string): vscode.WorkspaceConfiguration {
+  const root = vscode.Uri.file(repo);
+  const folder = vscode.workspace.getWorkspaceFolder(root) ?? vscode.workspace.workspaceFolders?.find((f) => {
+    const relative = path.relative(repo, f.uri.fsPath);
+    return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+  });
+  return vscode.workspace.getConfiguration('cppo', folder?.uri ?? root);
+}
+
+export function projectSetupHints(repo: string): string[] {
+  const hints: string[] = [];
+  if (!projectConfiguration(repo).get<string>('agentTasks.checks', '').trim()) {
+    hints.push('No project checks are configured for this repo — ask the user to run "CPPO: Set Up This Project".');
+  }
+  if (!repoFile(repo, '.cppo/briefing.md')) {
+    hints.push('No project briefing exists for this repo — ask the user to run "CPPO: Set Up This Project".');
+  }
+  return hints;
+}
+
 export function projectBriefing(repo: string, runner: BriefingRunner = 'claude', opts: { checks?: string; excludeTaskId?: string } = {}): Briefing {
   if (!vscode.workspace.isTrusted) return { text: '', parts: [] };
-  const cfg = vscode.workspace.getConfiguration('cppo', vscode.Uri.file(repo));
+  const cfg = projectConfiguration(repo);
   if (!cfg.get<boolean>('briefing.enabled', true) || (runner === 'answer' && !cfg.get<boolean>('briefing.consultations', true))) {
     return { text: '', parts: [] };
   }

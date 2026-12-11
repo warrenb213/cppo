@@ -12,6 +12,9 @@ export interface TaskView {
   waitUntil?: number;
   waitReason?: string;
   managedBy?: number;
+  deliveredAt?: number;
+  waiterSeenAt?: number;
+  waiterActive?: boolean;
 }
 
 const TASK_ID = '[tp][a-z0-9]{9,}';
@@ -76,21 +79,22 @@ export function distantReset(t: Pick<TaskView, 'status' | 'waitUntil'>, now = Da
   return t.status === 'queued' && typeof t.waitUntil === 'number' && t.waitUntil > now + 10 * 60_000;
 }
 
-export function decideStop(o: { transcript: string; task: (id: string) => TaskView | undefined; blocksInARow: number; maxBlocks?: number }): { block: boolean; reason?: string } {
+export function decideStop(o: { transcript: string; task: (id: string) => TaskView | undefined; blocksInARow: number; maxBlocks?: number; waiterPath?: string }): { block: boolean; reason?: string } {
   if (o.blocksInARow >= (o.maxBlocks ?? 60)) return { block: false };
   const session = sessionTasks(o.transcript);
   const tasks = session.started.map(o.task).filter((t): t is TaskView => Boolean(t))
     .filter((t) => !distantReset(t));
-  const running = tasks.filter((t) => t.status === 'running' || t.status === 'queued');
+  const running = tasks.filter((t) => (t.status === 'running' || t.status === 'queued') &&
+    !t.waiterActive && !(t.waiterSeenAt && Date.now() - t.waiterSeenAt < 300_000));
   if (running.length) {
     const describe = (t: TaskView) => `${t.id.startsWith('p') ? 'Plan' : 'Agent task'} ${t.id}${t.id.startsWith('p') ? '' : ` on ${t.worker}`} is ${t.status === 'queued' ? 'queued' : 'still running'} (${t.minutes} min, ${t.turns} turns; last: ${t.lastAction ?? '—'}${t.managedBy ? `; managed by another extension host (pid ${t.managedBy})` : ''}).`;
     return {
       block: true,
       reason: running.slice(0, 5).map(describe).join('\n') + (running.length > 5 ? `\n…and ${running.length - 5} more.` : '') +
-        `\nDon't end your turn while ${running.length === 1 ? 'it runs' : 'they run'}: call ${running[0].id.startsWith('p') ? 'wait_plan with plan_id' : 'wait_task with task_id'} "${running[0].id}" now (it waits up to 4 minutes) and keep calling it until ${running.length === 1 ? 'it is' : 'each is'} done${running.length > 1 ? ', waiting for them one by one' : ''}, then review the result and apply or report it.`,
+        `\nRun ${o.waiterPath ?? 'cppo-wait'} ${running.map((t) => t.id).join(' ')} in the background (Bash run_in_background) to be woken when they finish; you can keep working or end your turn. Or call ${running[0].id.startsWith('p') ? 'wait_plan with plan_id' : 'wait_task with task_id'} "${running[0].id}" and keep waiting, then review the result and apply or report it.`,
     };
   }
-  const unread = tasks.find((t) => !session.read.has(t.id));
+  const unread = tasks.find((t) => t.status !== 'running' && t.status !== 'queued' && !t.deliveredAt && !session.read.has(t.id));
   if (unread) return {
     block: true,
     reason: `${unread.id.startsWith('p') ? 'Plan' : 'Agent task'} ${unread.id}${unread.id.startsWith('p') ? '' : ` on ${unread.worker}`} has finished but you haven't read its result. Call ${unread.id.startsWith('p') ? 'wait_plan with plan_id' : 'wait_task with task_id'} "${unread.id}" to get its report and diff, review it, then apply it with apply_task_changes or tell the user why not.`,

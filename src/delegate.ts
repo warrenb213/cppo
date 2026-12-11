@@ -9,6 +9,7 @@ import { WorkerHistory, scorecards, roleStatsLine, outputTokensPerSecond } from 
 import { capThinkingBudget, messagesRequest, MessagesCallError, type MessagesReply } from './messages';
 import { workingRoot } from './workdir';
 import { decideStop, distantReset, readTranscriptTail, sessionTasks } from './handoff';
+import { shellQuote, waiterWrapper, waitForTasks, WaitRequestError } from './taskWaiter';
 import { log } from './log';
 import { quotaInfo, TASK_LIMITS, TaskStartValidationError, type AgentTasks, type QuotaHooks, type ReviewRequest, type ReviewResponse, type StartOptions } from './agentTasks';
 import { UsageBook, zaiQuota, fromRateLimitInfo, claudeCodeUsage, type UsageEntry, type UsageWindow } from './usage';
@@ -338,6 +339,8 @@ export function visionError(message: string): { sees?: false; note: string } {
 export class DelegateServer implements vscode.Disposable {
   readonly history = new WorkerHistory(workingRoot());
   scorecards() { return scorecards(this.history.read()); }
+  /** Optional per-project lessons metric, supplied by the briefing command. */
+  briefingLessonsLine?: () => Promise<string | undefined>;
   private server: http.Server | undefined;
   private port = 0;
   /** The lead's token: every tool. Stable across restarts of this window's extension host (endpoint files). */
@@ -455,7 +458,10 @@ export class DelegateServer implements vscode.Disposable {
     }
     this.server = server;
     this.port = (server.address() as { port: number }).port;
-    if (dir) saveEndpoint(dir, { port: this.port, token: this.token, workerToken: this.workerToken });
+    if (dir) {
+      saveEndpoint(dir, { port: this.port, token: this.token, workerToken: this.workerToken });
+      saveWaiter(dir, waiterWrapper(process.execPath, path.join(__dirname, 'cppoWait.js'), path.join(dir, ENDPOINT_FILE)));
+    }
     this.lastTools = JSON.stringify([this.tools(true), this.tools(false)]);
     log(`workers: MCP server on 127.0.0.1:${this.port}${saved?.port === this.port ? ' (same as before the restart)' : ''} (${this.source.workers().map((w) => w.id).join(', ')})`);
   }
@@ -489,6 +495,9 @@ export class DelegateServer implements vscode.Disposable {
       res.end(body ? JSON.stringify(body) : undefined);
     };
     const lead = req.headers.authorization === `Bearer ${this.token}`;
+    const isWait = new URL(req.url ?? '/', 'http://localhost').pathname === '/cppo/wait';
+    if (isWait && !lead) return send(401, { error: 'unauthorized' });
+    if (isWait && req.method !== 'POST') return send(405);
     const taskId = new URL(req.url ?? '/', 'http://localhost').searchParams.get('task_id') ?? undefined;
     const taskToken = taskId ? this.taskToken(taskId) : undefined;
     if (!lead && req.headers.authorization !== `Bearer ${this.workerToken}` &&
@@ -518,6 +527,26 @@ export class DelegateServer implements vscode.Disposable {
     } catch {
       return send(400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'parse error' } });
     }
+    if (isWait) {
+      if (!this.agents) return send(503, { error: 'Agent tasks are unavailable.' });
+      const controller = new AbortController();
+      const abort = () => controller.abort();
+      res.on('close', abort);
+      try {
+        const result = await waitForTasks(this.agents, msg, controller.signal);
+        if (!res.destroyed) {
+          // Intermediate polls are discarded by cppo-wait; acknowledge only its final output.
+          if (result.done) res.once('finish', () => {
+            for (const r of result.results) if (r.done) this.agents!.markDelivered(r.id);
+          });
+          send(200, result);
+        }
+      } catch (err) {
+        if (!res.destroyed) send(err instanceof WaitRequestError ? err.status : 500,
+          { error: err instanceof WaitRequestError ? err.message : 'Could not wait for these ids.' });
+      } finally { res.off('close', abort); }
+      return;
+    }
     if (msg.id === undefined) return send(202); // a notification (initialized, cancelled…)
     const reply = (result: Json) => send(200, { jsonrpc: '2.0', id: msg.id, result });
     const fail = (code: number, message: string) => send(200, { jsonrpc: '2.0', id: msg.id, error: { code, message } });
@@ -530,11 +559,11 @@ export class DelegateServer implements vscode.Disposable {
           instructions:
             'Other AI models (workers) the user enabled. `delegate` asks one a question (answers only). ' +
             'Where enabled, start_task runs one as an agent on a scratch worktree of the repo (Google AI: edit-only, no shell; Claude Code: auto mode; Codex: workspace-write sandbox) and returns a ' +
-            'diff via wait_task; review it before apply_task_changes. Ask by `role` (list_roles: quick, ' +
+            'report via wait_task or the background waiter; read the diff with show_diff before apply_task_changes. Ask by `role` (list_roles: quick, ' +
             'second-opinion, review, visual-review, hard-reasoning, implement, test-and-fix, vector-art, 2d-art) so the user\'s ' +
             'choice of model, effort and fallbacks applies. Check workers\' output before relying on it. ' +
             'To check screenshots or renders, ask visual-review with images instead of reading them yourself; read an image yourself only when the answer is unclear or the decision is high-stakes. ' +
-            "After start_task, keep working: call wait_task (it waits up to 4 minutes) until every task you started is done, then review each diff and apply or report it (a task queued for a plan reset more than 10 minutes away returns at once and needs no repeated waiting); don't end your turn while tasks you started are still running. " +
+            'After start_task or start_plan, prefer running the returned cppo-wait command in the background (Bash run_in_background). You can keep working or end your turn while the waiter runs; the result arrives when the command exits. wait_task and wait_plan remain available (up to 240 seconds per call; distant plan resets return at once for tasks). Review finished results and read their diffs with show_diff before applying or report why not. ' +
             'Configured project checks run before review and failures return to the worker for a fix; set checks: false to skip them for this task. In review fix mode, findings go back to the worker automatically. ' +
             'Use start_plan for up to 12 related steps with after keys; wait_plan follows integration, combined checks and review. Apply its plan id when ready. ' +
             'apply_task_changes also accepts task_ids for combined checks, and resolve: true starts a worker when merging conflicts. ' +
@@ -656,7 +685,7 @@ export class DelegateServer implements vscode.Disposable {
           'gets the project briefing automatically; keep .cppo/briefing.md current instead of repeating conventions in every task. It ' +
           'sees its copy, the briefing and what you put in task/context: gitignored files (scratch folders, build output) ' +
           'are not in it unless listed in `include` — or named in task/context by absolute path, which copies ' +
-          "that file in. Keep calling wait_task until it is done, then review the diff and apply or report it; a task queued for a plan reset more than 10 minutes away needs no repeated waiting; don't end your turn while it runs. " +
+          'that file in. Prefer the returned cppo-wait command in the background (Bash run_in_background); you can keep working or end your turn while it runs. Review the result and read its diff with show_diff before applying or report why not. ' +
           'Configured project checks run before review and failures return to the worker for a fix; set checks: false to skip them for this task. ' +
           'Configured cross-review runs on the finished change before the result reaches you; in fix mode, findings go back to the worker automatically. Set review: false to skip it for this task. ' +
           'If you lose track of a task — after a restart or a reset of your context — call list_tasks.',
@@ -710,12 +739,22 @@ export class DelegateServer implements vscode.Disposable {
       },
       {
         name: 'wait_task',
-        description: "Wait for an agent task (up to `seconds`), then return its status — or, when done, the worker's report and the diff of its changes.",
+        description: "Wait for an agent task (up to `seconds`), then return its status — or, when done, the worker's report, file summary and diffs up to 8 KB. Read larger diffs with show_diff. Prefer the background waiter to repeated polling.",
         inputSchema: {
           type: 'object',
           properties: { task_id: id, seconds: { type: 'integer', minimum: 1, maximum: 240, description: 'How long to wait, at most 240 s (default 120); call again if it is still running.' } },
           required: ['task_id'],
         },
+      },
+      {
+        name: 'show_diff',
+        description: 'Read the full collected diff for a task or plan before applying it. Filter by repo-relative file paths and paginate with offset; keep the same paths on later pages.',
+        inputSchema: { type: 'object', properties: {
+          task_id: { type: 'string', description: 'A task or plan id.' },
+          paths: { type: 'array', items: { type: 'string' }, description: 'Repo-relative file paths; return only matching file sections.' },
+          offset: { type: 'integer', minimum: 0, description: 'Character offset in the filtered diff (default 0).' },
+          max_chars: { type: 'integer', minimum: 1, maximum: 45000, default: 40000 },
+        }, required: ['task_id'] },
       },
       {
         name: 'cancel_task',
@@ -736,7 +775,7 @@ export class DelegateServer implements vscode.Disposable {
       {
         name: 'apply_task_changes',
         description:
-          'Apply reviewed task_id (task or plan id) or task_ids to the working tree, with combined checks. ' +
+          'Apply reviewed task_id (task or plan id) or task_ids to the working tree, with combined checks. Read the diffs with show_diff first. ' +
           'Use resolve: true for conflicts or failed checks, and accept_review: true after weighing held findings. ' +
           'While checking, nothing applies; call again with the same arguments.',
         inputSchema: { type: 'object', properties: {
@@ -763,7 +802,7 @@ export class DelegateServer implements vscode.Disposable {
       { name: 'start_plan', description: 'Run a plan of steps, then integrate, check and review the combined change; in fix mode, review findings go back to the worker automatically.',
         inputSchema: { type: 'object', properties: { title: { type: 'string' }, context: { type: 'string' },
           steps: { type: 'array', items: step, minItems: 1, maxItems: 12 }, review: { type: 'boolean', default: true } }, required: ['steps'] } },
-      { name: 'wait_plan', description: 'Wait for a plan, then return step progress or the reports and combined diff.',
+      { name: 'wait_plan', description: 'Wait for a plan, then return step progress or reports, a file summary and the integrated diff up to 8 KB. Read larger diffs with show_diff. Prefer the background waiter to repeated polling.',
         inputSchema: { type: 'object', properties: { plan_id: { type: 'string' }, seconds: { type: 'integer', minimum: 1, maximum: 240 } }, required: ['plan_id'] } },
       { name: 'retry_plan_step', description: 'Replace one finished plan step and rerun its dependents.',
         inputSchema: { type: 'object', properties: { plan_id: { type: 'string' }, key: { type: 'string' },
@@ -812,6 +851,15 @@ export class DelegateServer implements vscode.Disposable {
     return this.usage.format([...new Set([LOGIN_PROVIDER, ...ws.map((w) => w.providerName)])]);
   }
 
+  private waiterCommand(): string {
+    const dir = this.configDir();
+    return dir ? shellQuote(path.resolve(dir, 'cppo-wait')) : 'cppo-wait';
+  }
+
+  private waiterHint(id: string): string {
+    return `To be woken when it finishes instead of polling, run in the background (Bash run_in_background): ${this.waiterCommand()} ${id}\nYou can keep working or end your turn; the result arrives when the command exits.`;
+  }
+
   private async call(name: string, args: Json, caller: 'lead' | 'agent' = 'lead', agentTaskId?: string): Promise<Json> {
     const deadline = Date.now() + CALL_TIMEOUT_MS;
     const text = (t: string, isError = false) => ({ content: [{ type: 'text', text: t }], ...(isError && { isError: true }) });
@@ -821,7 +869,7 @@ export class DelegateServer implements vscode.Disposable {
         const transcript = readTranscriptTail(args.transcript_path);
         const key = typeof args.session_id === 'string' ? args.session_id : '';
         const count = this.stopBlocks.get(key) ?? 0;
-        const decision = decideStop({ transcript, task: (id) => this.agents!.view(id), blocksInARow: count });
+        const decision = decideStop({ transcript, task: (id) => this.agents!.view(id), blocksInARow: count, waiterPath: this.waiterCommand() });
         this.stopBlocks.set(key, decision.block ? count + 1 : 0);
         if (!decision.block) return text('{}');
         const tasks = sessionTasks(transcript).started.map((id) => this.agents!.view(id)).filter((t) => t !== undefined);
@@ -834,7 +882,9 @@ export class DelegateServer implements vscode.Disposable {
     if (name === 'list_workers') {
       const ws = this.source.workers();
       const cards = this.scorecards();
-      return text(ws.map((w) => `- ${w.id}: ${w.note} (${w.providerName}, model ${w.model}${w.effort ? `, effort: ${w.effort}` : ''})${w.can?.vision ? ` — sees images (${w.visionSource ?? 'name'})` : w.visionSource === 'unchecked' ? ' — images not checked yet' : ''}${w.agent ? w.noShell ? ' — agent tasks: edit-only, no shell; the lead runs checks' : ' — agent tasks: edits and commands' : ''}\n  ${roleStatsLine(cards, w.id)}`).join('\n') || 'No workers are enabled.');
+      const lessons = await this.briefingLessonsLine?.();
+      const list = ws.map((w) => `- ${w.id}: ${w.note} (${w.providerName}, model ${w.model}${w.effort ? `, effort: ${w.effort}` : ''})${w.can?.vision ? ` — sees images (${w.visionSource ?? 'name'})` : w.visionSource === 'unchecked' ? ' — images not checked yet' : ''}${w.agent ? w.noShell ? ' — agent tasks: edit-only, no shell; the lead runs checks' : ' — agent tasks: edits and commands' : ''}\n  ${roleStatsLine(cards, w.id)}`).join('\n') || 'No workers are enabled.';
+      return text(list + (lessons ? `\n\n${lessons}` : ''));
     }
     if (name === 'provider_usage') return text(await this.usageReport());
     if (name === 'get_briefing') {
@@ -844,7 +894,7 @@ export class DelegateServer implements vscode.Disposable {
       try { return text(projectBriefing(await workspaceRepoRoot(), runner).text); }
       catch { return text(''); }
     }
-    if (this.agents && ['start_task', 'wait_task', 'cancel_task', 'apply_task_changes', 'list_tasks', 'start_plan', 'wait_plan', 'retry_plan_step'].includes(name)) {
+    if (this.agents && ['start_task', 'wait_task', 'show_diff', 'cancel_task', 'apply_task_changes', 'list_tasks', 'start_plan', 'wait_plan', 'retry_plan_step'].includes(name)) {
       try {
         const id = String(args.task_id ?? '');
         if (name === 'list_tasks') {
@@ -853,7 +903,7 @@ export class DelegateServer implements vscode.Disposable {
         if (name === 'start_plan') {
           const r = await this.agents.startPlan({ title: typeof args.title === 'string' ? args.title : undefined,
             context: typeof args.context === 'string' ? args.context : undefined, steps: args.steps, review: args.review !== false });
-          return text(`Started plan ${r.id}. Call wait_plan with plan_id "${r.id}" until it finishes, then review and apply or report it.`);
+          return text(`Started plan ${r.id}. Review its result and diff before applying or report why not.\n${this.waiterHint(r.id)}`);
         }
         if (name === 'wait_plan') {
           const r = await this.agents.waitPlan(String(args.plan_id ?? ''), Number(args.seconds) || 120);
@@ -868,20 +918,36 @@ export class DelegateServer implements vscode.Disposable {
         if (name === 'start_task') {
           const { r, routed, w, effort, after, passed } = await this.startAgent(args);
           const stats = !args.role ? `\n${roleStatsLine(this.scorecards(), w.id, routed.role)}` : '';
-          const briefing = r.briefing ? `\n${describeBriefing(r.briefing)}` : '';
-          if (r.waitUntil) return text(`Queued task ${r.id} until ${new Date(r.waitUntil).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })} — every worker for ${routed.role ? `role ${routed.role}` : w.id} is out of quota (${r.waitReason}). CPPO will re-route automatically; ${distantReset({ status: 'queued', waitUntil: r.waitUntil }) ? "you don't need to keep waiting" : 'call wait_task again now and keep waiting'}.${briefing}${stats}`);
+          const briefing = [r.briefing ? describeBriefing(r.briefing) : '', ...this.agents.setupHints(r.id)]
+            .filter(Boolean).map((line) => `\n${line}`).join('');
+          if (r.waitUntil) return text(`Queued task ${r.id} until ${new Date(r.waitUntil).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })} — every worker for ${routed.role ? `role ${routed.role}` : w.id} is out of quota (${r.waitReason}). CPPO will re-route automatically; ${distantReset({ status: 'queued', waitUntil: r.waitUntil }) ? "you don't need to keep waiting" : 'use the background waiter or call wait_task'}.${briefing}${stats}\n${this.waiterHint(r.id)}`);
           return text(
             `${r.queued ? 'Queued' : 'Started'} task ${r.id} on ${w.id}${args.team === true ? ' in team mode' : ''}${after ? `, building on ${after}` : ''}` +
               `${r.queued ? (after ? ` — it starts when ${after} is done` : ' — it starts when a slot frees') : ''}. ` +
               `${routed.role ? ` Role ${routed.role}${effort ? `, effort ${effort}` : ''}${passed.length ? ` (${passed.join('; ')})` : ''}.` : effort ? `At effort ${effort}. ` : ''}` +
-              ` Don't end your turn while it runs: call wait_task with task_id "${r.id}" now (it waits up to 4 minutes) and keep calling it until the task is done, then review the diff and apply or report it.${briefing}${r.note ? `\n\nSnapshot: ${r.note}` : ''}${stats}`
+              ` Review its result and diff before applying or report why not.${briefing}${r.note ? `\n\nSnapshot: ${r.note}` : ''}${stats}\n${this.waiterHint(r.id)}`
           );
         }
         if (name === 'wait_task') {
           const r = await this.agents.wait(id, Number(args.seconds) || 120);
           return text(r.text, r.isError);
         }
-        if (name === 'cancel_task') return text(this.agents.cancel(id));
+        if (name === 'show_diff') {
+          if (caller !== 'lead') return text('Tool show_diff is not available here.', true);
+          if (args.paths !== undefined && (!Array.isArray(args.paths) || args.paths.some((p: unknown) => typeof p !== 'string'))) return text('paths must be a list of repo-relative file paths.', true);
+          for (const key of ['offset', 'max_chars']) {
+            const value = args[key];
+            if (value !== undefined && (typeof value !== 'number' || !Number.isInteger(value) || value < (key === 'offset' ? 0 : 1))) return text(`${key} must be a ${key === 'offset' ? 'nonnegative' : 'positive'} integer.`, true);
+          }
+          const r = await this.agents.showDiff(id, args.paths as string[] | undefined, args.offset as number | undefined, args.max_chars as number | undefined);
+          return text(r.text, r.isError);
+        }
+        if (name === 'cancel_task') {
+          const result = this.agents.cancel(id);
+          // Only the lead's own cancel tells it what happened; the panel's cancel doesn't.
+          this.agents.markDelivered(id);
+          return text(result);
+        }
         if ((args.task_id === undefined) === (args.task_ids === undefined)) return text('Pass exactly one of task_id or task_ids.', true);
         if (args.task_id !== undefined && (typeof args.task_id !== 'string' || !args.task_id)) return text('task_id must be a nonempty task or plan id.', true);
         if (args.task_ids !== undefined && !Array.isArray(args.task_ids)) return text('task_ids must be a nonempty list of task or plan ids.', true);
@@ -939,6 +1005,60 @@ export class DelegateServer implements vscode.Disposable {
       log(`workers: role ${routed.role}: ${w.id} failed (${r.error.slice(0, 120)}), falling back to ${routed.order[i + 1].worker.id}`);
     }
     return text(`No worker could serve it.${notes.length ? `\n(${notes.join('; ')})` : ''}`, true);
+  }
+
+  hasWorkers(): boolean { return this.source.workers().length > 0; }
+
+  /** Setup supplies its own bounded files, including the selected repo in a multi-root window. */
+  async draftProjectBriefing(task: string, context: string, onWorker: (id: string) => void): Promise<{ worker: string; text: string } | undefined> {
+    if (!vscode.workspace.isTrusted || !this.hasWorkers()) return undefined;
+    if (task.length + context.length > MAX_CONTEXT_CHARS) throw new Error('Too much project context for a briefing draft.');
+    const deadline = Date.now() + INTERNAL_CALL_TIMEOUT_MS;
+    const routed = await this.route({ role: 'second-opinion' }, 'answer').catch(() => ({ error: 'Worker routing unavailable.' }));
+    const order = 'error' in routed ? [] : routed.order;
+    // An empty or unavailable role should still allow a template to be drafted by an enabled worker.
+    const ids = [...new Set([...order.map(({ worker }) => worker.id), ...this.source.workers().map((w) => w.id)])];
+    for (const id of ids) {
+      if (this.disposed || deadline - Date.now() < MIN_FALLBACK_MS) break;
+      let candidate = order.find(({ worker }) => worker.id === id);
+      if (!candidate) {
+        const direct = await this.route({ worker: id }, 'answer').catch(() => ({ error: 'Worker unavailable.' }));
+        if ('error' in direct) continue;
+        candidate = direct.order[0];
+      }
+      if (!candidate || this.blocked(id)) continue;
+      const { worker, effort } = candidate;
+      onWorker(id);
+      const result = await this.consultOnce(worker, effort, task, context, 2_048, deadline - Date.now(),
+        'lead', 'second-opinion', undefined, [], false, false).catch((err) => ({ error: (err as Error).message }));
+      if ('answer' in result && result.answer.trim()) return { worker: id, text: result.answer.trim() };
+      if ('error' in result) {
+        const quota = quotaInfo(result.error);
+        if (quota) await this.exhausted(id, quota.until, result.error);
+      }
+    }
+    return undefined;
+  }
+
+  /** Internal briefing suggestions use the user's second-opinion chain and normal consultation bookkeeping. */
+  async consultBriefingLessons(task: string, context: string): Promise<{ worker: string; answer: string }> {
+    if (task.length + context.length > MAX_CONTEXT_CHARS) throw new Error('Too much review context to suggest briefing lessons.');
+    const started = Date.now();
+    const routed = await this.route({ role: 'second-opinion' }, 'answer');
+    if ('error' in routed) throw new Error(routed.error);
+    for (let i = 0; i < routed.order.length; i++) {
+      const { worker: w, effort } = routed.order[i];
+      if (this.blocked(w.id)) continue;
+      const remaining = INTERNAL_CALL_TIMEOUT_MS - (Date.now() - started);
+      if (remaining < MIN_FALLBACK_MS) break;
+      // The context carries the current briefing itself; the automatic prefix would send a second, clipped copy.
+      const r = await this.consultOnce(w, effort, task, context, DEFAULT_OUTPUT_TOKENS, remaining, 'lead', 'second-opinion', undefined, [], false, false);
+      if ('answer' in r) return { worker: w.id, answer: r.answer };
+      const quota = quotaInfo(r.error);
+      if (quota) await this.exhausted(w.id, quota.until, r.error);
+      if (i === routed.order.length - 1 || (!quota && !worthFallingBack(r.error))) throw new Error(`Worker ${w.id} could not suggest briefing lessons: ${r.error}`);
+    }
+    throw new Error('No second-opinion worker could suggest briefing lessons.');
   }
 
   /** Consult the review role, preferring a provider independent of the task's worker. */
@@ -1260,7 +1380,8 @@ export class DelegateServer implements vscode.Disposable {
     role?: string,
     review?: true,
     images: ConsultImage[] = [],
-    mcpBound = false
+    mcpBound = false,
+    includeBriefing = true
   ): Promise<{ answer: string; meta: string } | { error: string }> {
     const deadline = Date.now() + timeoutMs;
     const remaining = () => Math.max(0, deadline - Date.now());
@@ -1270,7 +1391,7 @@ export class DelegateServer implements vscode.Disposable {
     const promptTask = labelImages(task, images);
     // Centralized here so delegate, worker consultations and cross-reviews all receive it.
     // Missing workspace/repo/files are normal for answer-only calls; the lead's context always wins the budget.
-    if (role !== 'image-check') {
+    if (role !== 'image-check' && includeBriefing) {
       try {
         const briefing = projectBriefing(await workspaceRepoRoot(), 'answer');
         context = prependConsultationBriefing(context, promptTask, briefing.text, MAX_CONTEXT_CHARS);
@@ -1583,6 +1704,21 @@ function saveEndpoint(dir: string, e: Endpoint): void {
     fs.renameSync(tmp, path.join(dir, ENDPOINT_FILE));
   } catch (err) {
     log(`workers: could not keep the endpoint for the next restart — ${(err as Error).message}`);
+  }
+}
+
+/** The lead's background waiter (taskWaiter.ts), owner-only beside the endpoint file. */
+function saveWaiter(dir: string, wrapper: string): void {
+  const file = path.join(dir, 'cppo-wait');
+  const tmp = path.join(dir, `cppo-wait.${process.pid}.tmp`);
+  try {
+    fs.writeFileSync(tmp, wrapper, { mode: 0o700 });
+    fs.chmodSync(tmp, 0o700);
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    // Without the wrapper the lead still has wait_task: say so, but keep the server registered.
+    log(`workers: could not write the background waiter ${file} — ${(err as Error).message}`);
+    try { fs.rmSync(tmp, { force: true }); } catch { /* nothing left behind */ }
   }
 }
 

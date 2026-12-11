@@ -22,6 +22,8 @@ import { RESTART_COMMAND, restartExtensionHost } from './restart';
 import { blockedByUnmarked, otherCopies, ownGeneration, stepAside, suggestRemoving } from './copies';
 import { startLease } from './lease';
 import { editProjectBriefing } from './projectRepo';
+import { ProjectSetup } from './projectSetupCommand';
+import { BriefingLessons } from './briefingLessons';
 
 /**
  * Everything this extension does rests on Linux semantics that we verified:
@@ -77,6 +79,8 @@ function activateUnsupported(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('cppo.switchProvider', explain),
     vscode.commands.registerCommand('cppo.addProvider', explain),
     vscode.commands.registerCommand('cppo.editProvider', explain),
+    vscode.commands.registerCommand('cppo.setupProject', explain),
+    vscode.commands.registerCommand('cppo.suggestBriefingLessons', explain),
     vscode.commands.registerCommand('cppo.showStatus', explain),
     vscode.commands.registerCommand('cppo.showLog', () => showLog())
   );
@@ -234,6 +238,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     cmd('cppo.checkImageSupport', () => workers.checkImageSupport()),
     cmd('cppo.showAgentTasks', () => agentTasks.showInteractive()),
     cmd('cppo.editProjectBriefing', () => editProjectBriefing()),
+    cmd('cppo.setupProject', () => projectSetup.run()),
+    cmd('cppo.suggestBriefingLessons', () => briefingLessons.suggest()),
     // The account hover links each task and worker to its transcripts.
     cmd('cppo.showAgentTaskTranscript', (id?: string) => (id ? transcripts.openTask(id) : transcripts.pick())),
     cmd('cppo.showWorkerTranscripts', (worker?: string) => transcripts.pick(worker)),
@@ -333,15 +339,24 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }
   );
   const workers: DelegateServer = new DelegateServer(providers, () => providers.ownConfigDir(), agentTasks);
+  const projectSetup = new ProjectSetup(context, agentTasks, workers);
+  const briefingLessons = new BriefingLessons(context.globalState, workers, agentTasks);
+  workers.briefingLessonsLine = () => briefingLessons.metricLine();
   const transcripts: Transcripts = new Transcripts(agentTasks, workers);
   statusBar.setAgentTasks(agentTasks, transcripts, workers.onDidConsult.event);
-  context.subscriptions.push(workers, agentTasks, transcripts);
+  context.subscriptions.push(workers, agentTasks, transcripts, briefingLessons);
+  context.subscriptions.push(
+    providers.onDidChange.event(() => projectSetup.offer()),
+    vscode.workspace.onDidChangeWorkspaceFolders(() => projectSetup.offer()),
+    vscode.workspace.onDidGrantWorkspaceTrust(() => projectSetup.offer())
+  );
   void providers.migrate().then(async () => {
     // Keys and this window's provider, left by CPPO's old name where we can't read them.
     await providers.adoptFromOldExtension().catch((err) => log(`adopting from Claude Parallel Accounts failed: ${(err as Error).message}`));
     await providers.sync();
     await workers.reconcile();
     workers.startVisionChecks();
+    projectSetup.offer();
     void providers.promptMissingKeys();
     void providers.noticeSharedCodex();
     void providers.noticeSharedGoogle();

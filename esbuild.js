@@ -19,6 +19,10 @@ const builds = [buildOptions, {
   ...buildOptions,
   entryPoints: ['src/agyFiles.ts'],
   outfile: 'dist/agyFiles.js',
+}, {
+  ...buildOptions,
+  entryPoints: ['src/cppoWait.ts'],
+  outfile: 'dist/cppoWait.js',
 }];
 
 Promise.all(builds.map(options => isWatch

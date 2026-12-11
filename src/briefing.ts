@@ -60,7 +60,7 @@ export function repoFile(repo: string, relative: string): string | undefined {
   } catch { return undefined; }
 }
 
-function readRepoFile(repo: string, relative: string, limit: number): string | undefined {
+export function readRepoFile(repo: string, relative: string, limit: number): string | undefined {
   const file = repoFile(repo, relative);
   if (!file) return undefined;
   let fd: number | undefined;
