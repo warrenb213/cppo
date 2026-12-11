@@ -4,6 +4,7 @@ import * as path from 'path';
 import { createHash, randomUUID } from 'crypto';
 import type { AgentTasks } from './agentTasks';
 import type { DelegateServer } from './delegate';
+import type { HostState } from './hostState';
 import { repoFile } from './briefing';
 import { workspaceRepoRoot } from './projectRepo';
 import { workingRoot } from './workdir';
@@ -100,7 +101,12 @@ export class BriefingLessons implements vscode.Disposable {
   private readonly interval: NodeJS.Timeout;
   private readonly changes: vscode.Disposable;
 
-  constructor(private readonly globalState: vscode.Memento, private readonly workers: DelegateServer, tasks: AgentTasks) {
+  /**
+   * Suggestions are kept per repo on this host's disk (hostState.ts), not in globalState, which VS Code shares with
+   * every remote host: a repo at the same path on another machine must not see this one's pending or rejected lessons.
+   * `legacy` is where 1.33.0–1.34.1 kept them; a repo's entry is adopted once and left there for hosts still on those.
+   */
+  constructor(private readonly host: HostState, private readonly legacy: vscode.Memento, private readonly workers: DelegateServer, tasks: AgentTasks) {
     this.changes = tasks.onDidChange.event(() => this.schedule());
     // Other windows on this host can complete reviews for the same repo too.
     this.interval = setInterval(() => this.schedule(), 30_000);
@@ -108,9 +114,19 @@ export class BriefingLessons implements vscode.Disposable {
   }
 
   private key(repo: string): string { return 'cppo.briefingLessons.' + createHash('sha256').update(repoIdentity(repo)).digest('hex'); }
-  private state(repo: string): LessonState { return this.globalState.get<LessonState>(this.key(repo), {}); }
-  private update(repo: string, patch: Partial<LessonState>): Thenable<void> {
-    return this.globalState.update(this.key(repo), { ...this.state(repo), ...patch });
+  private all(): Record<string, LessonState> {
+    const value = this.host.get<unknown>('claudeProfiles.briefingLessons');
+    return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, LessonState> : {};
+  }
+  private state(repo: string): LessonState {
+    const key = this.key(repo);
+    const all = this.all();
+    return Object.prototype.hasOwnProperty.call(all, key) ? all[key] : this.legacy.get<LessonState>(key, {});
+  }
+  private update(repo: string, patch: Partial<LessonState>): Promise<void> {
+    const key = this.key(repo);
+    // Read fresh: another window on this host may have written since.
+    return this.host.update('claudeProfiles.briefingLessons', { ...this.all(), [key]: { ...this.state(repo), ...patch } });
   }
 
   private schedule(): void {

@@ -346,7 +346,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     const own = providers.ownConfigDir();
     return [...(own ? [own] : []), ...registry.list().map((a) => a.dir), ...allWorkingDirs()];
   });
-  const briefingLessons = new BriefingLessons(context.globalState, workers, agentTasks);
+  const briefingLessons = new BriefingLessons(state, context.globalState, workers, agentTasks);
   workers.briefingLessonsLine = () => briefingLessons.metricLine();
   const transcripts: Transcripts = new Transcripts(agentTasks, workers);
   statusBar.setAgentTasks(agentTasks, transcripts, workers.onDidConsult.event);

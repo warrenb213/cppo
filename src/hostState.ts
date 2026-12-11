@@ -52,6 +52,8 @@ const KEYS = [
   'claudeProfiles.codexSharedAck',
   /** Google AI providers whose shared host sign-in the user already confirmed. */
   'claudeProfiles.googleSharedAck',
+  /** Briefing lesson suggestions per repo on this host: pending, rejected, timing (briefingLessons.ts). */
+  'claudeProfiles.briefingLessons',
 ] as const;
 export type HostStateKey = (typeof KEYS)[number];
 

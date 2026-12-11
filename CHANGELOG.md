@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.34.2 — 2026-12-11
+
+- **Briefing lesson suggestions stay on the machine they belong to.** Pending suggestions, rejected lessons and the reminder timing are now kept per repo in this host's `~/.claude-windows/.state.json`, like accounts and providers. Before, they were in VS Code's own storage, which every Remote-SSH host shares: lessons you rejected on one machine could be hidden on another with a repo at the same path. Each repo's existing record is adopted once on upgrade.
+
 ## 1.34.1 — 2026-12-11
 
 - **Set Up This Project explains itself.** An opening message says what each of the four steps is for (checks, review mode, project briefing, visual checks), and every step is titled "Step N of 4".
