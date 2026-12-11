@@ -92,6 +92,8 @@ function firstLessonDate(briefing: string): number | undefined {
 export class BriefingLessons implements vscode.Disposable {
   private readonly history = new ReviewLessonHistory(workingRoot());
   private suggesting = false;
+  /** The open lesson picker, brought back if the command runs again while it's hidden. */
+  private picker?: vscode.QuickPick<vscode.QuickPickItem & { lesson: SuggestedLesson }>;
   private checking = false;
   private disposed = false;
   private timer?: NodeJS.Timeout;
@@ -137,7 +139,7 @@ export class BriefingLessons implements vscode.Disposable {
 
   async suggest(repo?: string): Promise<void> {
     if (!vscode.workspace.isTrusted) throw new Error('Briefing lessons are unavailable in Restricted Mode.');
-    if (this.suggesting) return;
+    if (this.suggesting) { this.picker?.show(); return; }
     this.suggesting = true;
     try {
       repo = repoIdentity(repo ?? await workspaceRepoRoot());
@@ -176,11 +178,24 @@ export class BriefingLessons implements vscode.Disposable {
         fs.writeFileSync(doc, lessonsDocument(result.worker, lessons), { mode: 0o600 });
         await vscode.commands.executeCommand('markdown.showPreviewToSide', vscode.Uri.file(doc));
       } catch { /* The picker still works without the side document. */ }
-      const picked = await vscode.window.showQuickPick(lessons.map((lesson, i) => ({
+      const items = lessons.map((lesson, i) => ({
         label: `${i + 1}. ${lesson.lesson}`, detail: `seen in ${lesson.count} separate changes (${lesson.tasks.join(', ')}) — ${lesson.why}`, lesson,
-      })), { canPickMany: true, ignoreFocusOut: true, title: 'CPPO: Suggest Briefing Lessons — full text in the preview beside',
-        placeHolder: 'Select lessons to add to the project briefing (Esc keeps them for next time)' });
-      if (!picked) return;
+      }));
+      let picked: typeof items | undefined;
+      for (;;) {
+        picked = await this.pick(items, picked);
+        if (!picked) {
+          // Reading the preview can close the picker: the suggestions stay saved, one click away.
+          void vscode.window.showInformationMessage(`CPPO: ${lessons.length} suggested lesson${lessons.length === 1 ? ' is' : 's are'} saved for 7 days.`, 'Choose lessons')
+            .then((a) => { if (a === 'Choose lessons' && !this.disposed) void this.suggest(repo).catch((err) => vscode.window.showErrorMessage(`CPPO: ${(err as Error).message}`)); });
+          return;
+        }
+        if (picked.length) break;
+        const confirm = await vscode.window.showWarningMessage(`Add none of the ${lessons.length} suggestions? They won't be suggested again.`,
+          { modal: true }, 'Reject all', 'Back to the list');
+        if (confirm === 'Reject all') break;
+        if (confirm === undefined) return;
+      }
       const accepted = new Set(picked.map((p) => p.lesson.lesson));
       const at = Date.now();
       const added = picked.length ? writeLessons(repo, [...accepted], new Date(at).toISOString().slice(0, 10)) : 0;
@@ -190,6 +205,25 @@ export class BriefingLessons implements vscode.Disposable {
       await this.update(repo, { pending: undefined, rejected, firstAcceptedAt: latest.firstAcceptedAt ?? firstLessonDate(briefing) ?? (added ? at : undefined) });
       await vscode.window.showInformationMessage(`CPPO: ${result.worker} added ${added} briefing lesson${added === 1 ? '' : 's'}; ${lessons.length - picked.length} rejected.`);
     } finally { this.suggesting = false; }
+  }
+
+  /** A picker that survives focus moving to the preview and can be shown again by the command. */
+  private pick<T extends vscode.QuickPickItem & { lesson: SuggestedLesson }>(items: T[], selected?: T[]): Promise<T[] | undefined> {
+    return new Promise((resolve) => {
+      const qp = vscode.window.createQuickPick<T>();
+      Object.assign(qp, { canSelectMany: true, ignoreFocusOut: true, items, selectedItems: selected ?? [],
+        title: 'CPPO: Suggest Briefing Lessons — full text in the preview beside',
+        placeholder: 'Tick lessons to add, then OK. Esc keeps them for 7 days; run the command again to come back.' });
+      let done = false;
+      const finish = (value: T[] | undefined) => {
+        if (done) return;
+        done = true; this.picker = undefined; qp.dispose(); resolve(value);
+      };
+      qp.onDidAccept(() => finish([...qp.selectedItems]));
+      qp.onDidHide(() => finish(undefined));
+      this.picker = qp as unknown as typeof this.picker;
+      qp.show();
+    });
   }
 
   async metricLine(): Promise<string | undefined> {

@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.33.1 — 2026-12-11
+
+- *Suggest Briefing Lessons*: if the picker closes while you read the suggestions, a notification brings it back, and running the command again reopens the same list without asking a worker. Clicking OK with nothing ticked now asks before rejecting every suggestion.
+
 ## 1.33.0 — 2026-12-11
 
 - The lead can run `cppo-wait` in the background and keep working or end its turn. It wakes with task or plan results, reconnects after a window reload, and replaces repeated polling.
