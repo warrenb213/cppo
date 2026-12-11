@@ -4,6 +4,7 @@ import * as crypto from 'crypto';
 import { ChildProcess, spawn } from 'child_process';
 import { killSession, LIMIT_SNIPPET } from './proc';
 import { git } from './taskGit';
+import { runVisualChecks, VisualCheckConfig, VisualCheckResult, VisualReviewer, visualRegressions } from './taskVisualChecks';
 
 const DEP_DIRS = ['node_modules', '.venv', 'venv', '.virtualenv', 'vendor', '.bundle', 'bower_components', 'Pods', '.gradle'];
 const LOG_BYTES = 2 * 1024 * 1024;
@@ -20,6 +21,9 @@ export interface CheckResult {
   round: number;
   /** The checks couldn't run (checkout or setup failed): not the worker's to fix. */
   error?: string;
+  visual?: VisualCheckResult;
+  visualOut?: string;
+  captureCommand?: string;
 }
 
 /** Shared by worker and check worktrees: only ignored, existing dependency folders. */
@@ -52,6 +56,9 @@ async function removeCheckWorktree(repo: string, worktree: string): Promise<void
 export async function runTaskChecks(opts: {
   id: string; repo: string; result: string; dir: string; cacheRoot: string;
   command: string; timeoutMs: number; round: number;
+  visual?: VisualCheckConfig;
+  task?: string;
+  reviewVisual?: VisualReviewer;
   onSpawn?: (child: ChildProcess) => void;
   cancelled?: () => boolean;
 }): Promise<CheckResult> {
@@ -63,6 +70,9 @@ export async function runTaskChecks(opts: {
   let timedOut = false;
   let created = false;
   let error: string | undefined;
+  let visual: VisualCheckResult | undefined;
+  let visualOut: string | undefined;
+  let captureCommand: string | undefined;
   const logFile = path.join(opts.dir, 'checks.log');
   fs.writeFileSync(logFile, '', { mode: 0o600 });
   // Keep the log and memory bounded even for a very noisy build; preserve the last output.
@@ -85,18 +95,25 @@ export async function runTaskChecks(opts: {
     await git(opts.repo, ['worktree', 'add', '--detach', worktree, opts.result], { GIT_LFS_SKIP_SMUDGE: '1' });
     await linkDependencies(opts.repo, worktree);
     if (opts.cancelled?.()) throw new Error('Checks cancelled by the lead.');
-    await new Promise<void>((resolve) => {
-      const child = spawn('/bin/sh', ['-c', LIMIT_SNIPPET, 'bash', '-lc', opts.command], {
+    const visualDir = fs.mkdtempSync(path.join(opts.dir, 'visual-'));
+    fs.chmodSync(visualDir, 0o700);
+    visualOut = path.join(visualDir, 'out');
+    fs.mkdirSync(visualOut, { mode: 0o700 });
+    const deadline = Date.now() + opts.timeoutMs;
+    const run = async (shellCommand: string) => new Promise<void>((resolve) => {
+      const remaining = Math.max(1, deadline - Date.now());
+      const child = spawn('/bin/sh', ['-c', LIMIT_SNIPPET, 'bash', '-lc', shellCommand], {
         cwd: worktree, detached: true, stdio: ['ignore', 'pipe', 'pipe'],
         env: {
-          ...process.env, CPPO_LIMIT_S: String(opts.timeoutMs / 1000),
+          ...process.env, CPPO_LIMIT_S: String(remaining / 1000),
           CPPO_TASK_ID: opts.id, CPPO_REPO: opts.repo, CPPO_WORKTREE: worktree, CPPO_CHECK_CACHE: cache,
+          CPPO_VISUAL_OUT: visualOut,
         },
       });
       const timer = setTimeout(() => {
         timedOut = true;
         if (child.pid) killSession(child.pid, 'SIGKILL');
-      }, opts.timeoutMs);
+      }, remaining);
       child.stdout!.on('data', capture);
       child.stderr!.on('data', capture);
       child.on('error', (err) => capture(Buffer.from(`\nCould not run checks: ${err.message}\n`)));
@@ -110,6 +127,17 @@ export async function runTaskChecks(opts: {
       });
       opts.onSpawn?.(child);
     });
+    await run(opts.command || ':');
+    if (exitCode === 0 && !timedOut && !opts.cancelled?.() && opts.visual?.command) {
+      captureCommand = opts.visual.command;
+      capture(Buffer.from(`\nVisual capture: ${opts.visual.command}\n`));
+      await run(opts.visual.command);
+    }
+    if (exitCode === 0 && !timedOut && !opts.cancelled?.() && opts.visual) {
+      visual = await runVisualChecks({ config: opts.visual, out: visualOut, dir: visualDir,
+        references: path.resolve(worktree, opts.visual.references), task: opts.task ?? '',
+        deadline, cancelled: opts.cancelled, review: opts.reviewVisual });
+    }
   } catch (err) {
     error = (err as Error).message;
     capture(Buffer.from(`\nChecks could not complete: ${error}\n`));
@@ -124,8 +152,9 @@ export async function runTaskChecks(opts: {
     fs.writeFileSync(logFile, output, { mode: 0o600 });
   }
   return {
-    command: opts.command, passed: !error && exitCode === 0 && !timedOut && !opts.cancelled?.(),
+    command: opts.command, passed: !error && exitCode === 0 && !timedOut && !opts.cancelled?.() && !visualRegressions(visual),
     exitCode, timedOut, ms: Date.now() - started, error,
+    visual, visualOut, captureCommand,
     tail: output.subarray(Math.max(0, output.length - TAIL_BYTES)).toString('utf-8'), round: opts.round,
   };
 }

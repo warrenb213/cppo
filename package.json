@@ -2,7 +2,7 @@
   "name": "cppo",
   "displayName": "CPPO — Claude Parallel Profile Orchestration",
   "description": "Make Claude Code the lead of a multi-model team. The Claude in your chat hands focused questions and real, sandboxed coding work to the other models you use — GLM on Z.ai, GPT through OpenAI Codex, Gemini through Google AI, Claude on your own plan — routes each kind of work by rules you set once, and reviews every change before it reaches your code. Underneath: a different Claude account in each VS Code window, with one shared conversation history.",
-  "version": "1.33.1",
+  "version": "1.34.0",
   "publisher": "BeboutItSolutions",
   "icon": "images/icon.png",
   "repository": {
@@ -115,6 +115,47 @@
           "default": "",
           "scope": "resource",
           "markdownDescription": "Shell command to build/test each completed agent result before review (for example `npm run compile`). Empty disables checks. Runs the worker's code on this machine in a fresh worktree; failures go back to the worker to fix."
+        },
+        "cppo.agentTasks.visualChecks": {
+          "type": "object",
+          "scope": "resource",
+          "required": ["references"],
+          "additionalProperties": false,
+          "markdownDescription": "Compare images in `$CPPO_VISUAL_OUT` with reference images after passing checks, including integrated plans. Omit this setting to disable. Changed images go to the visual-review role; regressions use the check fix-round limit. Capture commands run the worker's code on this machine.",
+          "properties": {
+            "images": {
+              "type": "string",
+              "default": "**/*.{png,jpg,jpeg,webp}",
+              "description": "Glob of produced images relative to CPPO_VISUAL_OUT (*, **, ?, character classes and brace alternatives)."
+            },
+            "references": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Reference images directory, relative to the repo or absolute. Match relative paths first, then unique file names."
+            },
+            "command": {
+              "type": "string",
+              "description": "Optional capture command, run after passing checks in the same check copy and environment."
+            },
+            "instructions": {
+              "type": "string",
+              "description": "What the visual reviewer should judge, such as missing geometry or lighting changes."
+            },
+            "maxPairs": {
+              "type": "integer",
+              "default": 12,
+              "minimum": 1,
+              "maximum": 40,
+              "description": "Maximum number of reference/new pairs compared per check run. Other pairs are listed as not compared."
+            },
+            "pixelTolerance": {
+              "type": "number",
+              "default": 0,
+              "minimum": 0,
+              "maximum": 255,
+              "description": "Maximum allowed difference in every channel for matching, equal-size 8-bit non-interlaced RGB, RGBA or gray PNGs."
+            }
+          }
         },
         "cppo.agentTasks.review": {
           "type": "string",

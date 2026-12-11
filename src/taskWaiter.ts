@@ -20,9 +20,9 @@ type WaitTasks = Pick<AgentTasks, 'view' | 'beginWaiter' | 'wait' | 'waitPlan'>;
 export async function waitForTasks(agents: WaitTasks, body: unknown, signal: AbortSignal) {
   const args = body as { ids?: unknown; any?: unknown } | null;
   if (!args || !Array.isArray(args.ids) || !args.ids.length || args.ids.some((id) => typeof id !== 'string' || !id) ||
-      (args.any !== undefined && typeof args.any !== 'boolean')) throw new WaitRequestError(400, 'Pass ids as a nonempty list of task or plan ids, and optional any as a boolean.');
+      (args.any !== undefined && typeof args.any !== 'boolean')) throw new WaitRequestError(400, 'Pass ids as a nonempty list of task, plan or review ids, and optional any as a boolean.');
   const ids = [...new Set(args.ids as string[])];
-  for (const id of ids) if (!agents.view(id)) throw new WaitRequestError(404, `Unknown task or plan ${id}.`);
+  for (const id of ids) if (!agents.view(id)) throw new WaitRequestError(404, `Unknown task, plan or review ${id}.`);
   const close = agents.beginWaiter(ids);
   const controller = new AbortController();
   setMaxListeners(0, controller.signal);

@@ -335,7 +335,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       pressure: (worker, scopes) => workers.pressure(worker, scopes),
       routeTask: (args) => workers.routeTask(args),
       reviewChange: (req) => workers.reviewChange(req),
-      reviewTimeoutMs: () => reviewTimeoutMs(providers.workers().length),
+      reviewVisual: (req) => workers.reviewVisual(req),
+      reviewTimeoutMs: (parts) => reviewTimeoutMs(providers.workers().length, parts),
     }
   );
   const workers: DelegateServer = new DelegateServer(providers, () => providers.ownConfigDir(), agentTasks);

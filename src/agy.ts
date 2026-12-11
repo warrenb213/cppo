@@ -139,8 +139,9 @@ export function agySignInCommand(ctx: AgyContext): string {
 type RunResult = { stdout: string; stderr: string; code: number | null; timedOut: boolean };
 
 /** Every headless run has a deadline and owns a process group, including shell tool descendants. */
-async function run(ctx: AgyContext, args: string[], timeoutMs: number, cwd?: string, input?: string): Promise<RunResult> {
+async function run(ctx: AgyContext, args: string[], timeoutMs: number, cwd?: string, input?: string, signal?: AbortSignal): Promise<RunResult> {
   const env = await agyRunEnv(ctx);
+  signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
     const child = spawn(ctx.bin, args, { cwd, env, detached: true, stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'] });
     let stdout = '';
@@ -156,10 +157,14 @@ async function run(ctx: AgyContext, args: string[], timeoutMs: number, cwd?: str
       // Keep this scheduled even if the parent exits first: a tool may ignore TERM.
       setTimeout(() => killGroup('SIGKILL'), 5_000);
     }, timeoutMs);
+    const abort = () => killGroup('SIGKILL');
+    signal?.addEventListener('abort', abort, { once: true });
     child.stdout!.on('data', (d: Buffer) => (stdout += d.toString()));
     child.stderr!.on('data', (d: Buffer) => (stderr = (stderr + d.toString()).slice(-16_000)));
-    child.on('error', (err) => { clearTimeout(timer); reject(err); });
-    child.on('close', (code) => { clearTimeout(timer); resolve({ stdout, stderr, code, timedOut }); });
+    child.on('error', (err) => { clearTimeout(timer); signal?.removeEventListener('abort', abort); reject(err); });
+    child.on('close', (code) => { clearTimeout(timer); signal?.removeEventListener('abort', abort);
+      if (signal?.aborted) reject(new Error('Visual checks cancelled.'));
+      else resolve({ stdout, stderr, code, timedOut }); });
     if (input !== undefined) {
       child.stdin!.on('error', (err: NodeJS.ErrnoException) => {
         // Preserve the CLI's diagnostic if it exits before consuming the images.
@@ -471,7 +476,8 @@ export async function callAgyWorker(
   timeoutMs: number,
   effort?: string,
   models?: AgyModel[],
-  images: ConsultImage[] = []
+  images: ConsultImage[] = [],
+  signal?: AbortSignal
 ): Promise<{ text: string; inputTokens?: number; outputTokens?: number; ms: number }> {
   if (!await agySignedIn(ctx)) throw new Error("Google AI isn't signed in");
   const family = models?.find((m) => m.id === model);
@@ -487,7 +493,7 @@ export async function callAgyWorker(
     settingsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cpa-agy-settings-'));
     const settingsFile = path.join(settingsDir, 'settings.json');
     writeAgySettings(settingsFile, agyConfinedSettings({ read: [dir, ...(files.spillDir ? [files.spillDir] : [])], write: [dir] }));
-    const r = await run(ctx, [...files.args, '--model', slug, '--output-format', images.length ? 'stream-json' : 'json', '--settings', settingsFile, '--print-timeout', `${timeoutMs / 1000}s`], timeoutMs, dir, files.input);
+    const r = await run(ctx, [...files.args, '--model', slug, '--output-format', images.length ? 'stream-json' : 'json', '--settings', settingsFile, '--print-timeout', `${timeoutMs / 1000}s`], timeoutMs, dir, files.input, signal);
     let result = parseAgyLine(r.stdout);
     if (images.length) {
       for (const line of r.stdout.split(/\r?\n/)) {

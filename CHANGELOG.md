@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.34.0 — 2026-12-11
+
+- Large changes are reviewed in up to eight parts, two at a time, then combined into one verdict. Results name each reviewer and any files left unreviewed. Tasks and plans keep their usual review and fix behavior.
+- The lead can review its own uncommitted edits with `review_changes`, then read the verdict with `wait_review` or the background `cppo-wait` command. Reviews include untracked text files, support file filters and staged changes, and keep finished results for 24 hours across reloads. The Stop hook waits for unread review results too.
+- **Visual checks against references.** Configure `cppo.agentTasks.visualChecks`, or use *Set Up This Project*, to capture scenes after project checks and compare them with reference images. Identical images and PNGs within your pixel tolerance pass locally; a worker reviews other pairs and sends regressions back for a check fix round. Task and plan results list verdicts, image paths and reviewers, including checks of integrated plans.
+- Captures stay in private task folders. Visual checks share check cancellation and time limits; missing image-capable workers skip the optional review and report why.
+
 ## 1.33.1 — 2026-12-11
 
 - *Suggest Briefing Lessons*: if the picker closes while you read the suggestions, a notification brings it back, and running the command again reopens the same list without asking a worker. Clicking OK with nothing ticked now asks before rejecting every suggestion.

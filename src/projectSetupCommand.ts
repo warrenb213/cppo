@@ -10,6 +10,7 @@ import { CheckCandidate, detectProjectChecks, projectBriefingTemplate, projectSe
 import { keepReviewLessons } from './reviewLessons';
 import { workingRoot } from './workdir';
 import { log } from './log';
+import { visualCheckConfig } from './taskVisualChecks';
 
 interface Project { label: string; description: string; repo: string; folder: vscode.WorkspaceFolder }
 
@@ -69,6 +70,7 @@ export class ProjectSetup {
       const checks = await this.chooseChecks(project.repo, candidates, cfg.get<string>('agentTasks.checks', ''));
       if (checks === undefined) return;
       await this.saveSetting(cfg, 'agentTasks.checks', checks);
+      await this.visualChecks(project, cfg);
       const modes = [
         { label: 'off', description: 'Skip cross-review of task results.' },
         { label: 'on', description: 'Review each finished change and report findings.' },
@@ -83,10 +85,36 @@ export class ProjectSetup {
     } finally { this.running = false; }
   }
 
-  private async saveSetting(cfg: vscode.WorkspaceConfiguration, name: string, value: string): Promise<void> {
+  private async saveSetting(cfg: vscode.WorkspaceConfiguration, name: string, value: unknown): Promise<void> {
     // Preserve existing folder overrides, and keep multi-root settings with the selected folder.
     const folder = (vscode.workspace.workspaceFolders?.length ?? 0) > 1 || cfg.inspect(name)?.workspaceFolderValue !== undefined;
     await cfg.update(name, value, folder ? vscode.ConfigurationTarget.WorkspaceFolder : vscode.ConfigurationTarget.Workspace);
+  }
+
+  private async visualChecks(project: Project, cfg: vscode.WorkspaceConfiguration): Promise<void> {
+    const choice = await pick([
+      { label: 'Skip visual setup', description: 'Keep the current visual checks setting', setup: false },
+      { label: 'Set up visual checks', description: 'Compare captured scenes with reference images', setup: true },
+    ], 'CPPO: Visual checks (optional)', 'Set up visual checks after the project checks?');
+    if (!choice?.setup) return;
+    const current = visualCheckConfig(cfg.get<unknown>('agentTasks.visualChecks'));
+    const folders = await vscode.window.showOpenDialog({ title: 'CPPO: Reference images directory',
+      canSelectFiles: false, canSelectFolders: true, canSelectMany: false,
+      defaultUri: vscode.Uri.file(path.resolve(project.repo, current?.references ?? '.')),
+      openLabel: 'Use reference images' });
+    if (!folders?.[0]) return;
+    const command = await vscode.window.showInputBox({ title: 'CPPO: Visual capture command (optional)',
+      value: current?.command ?? '', prompt: 'Runs after passing checks in the same copy. Write images to $CPPO_VISUAL_OUT; leave empty if checks capture them.' });
+    if (command === undefined) return;
+    const instructions = await vscode.window.showInputBox({ title: 'CPPO: Visual review instructions (optional)',
+      value: current?.instructions ?? '', prompt: 'What matters? For example: ignore 1-level noise; flag missing geometry and lighting changes.' });
+    if (instructions === undefined) return;
+    const rel = path.relative(project.repo, folders[0].fsPath);
+    const references = rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)
+      ? rel.split(path.sep).join('/') || '.' : folders[0].fsPath;
+    await this.saveSetting(cfg, 'agentTasks.visualChecks', {
+      ...(current ?? {}), references, command: command.trim(), instructions: instructions.trim(),
+    });
   }
 
   private async chooseChecks(repo: string, candidates: CheckCandidate[], current: string): Promise<string | undefined> {

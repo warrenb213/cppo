@@ -18,6 +18,7 @@ import { clampEffort, Effort } from './roles';
 import { jsonLines, readMemberLog, saveMemberLog } from './memberLogs';
 import { killSession, LIMIT_SNIPPET, processStarted, sessionPids } from './proc';
 import { CheckResult, linkDependencies, runTaskChecks } from './taskChecks';
+import { VisualCheckConfig, VisualReviewer, visualCheckConfig, visualCheckReport, visualRegressions } from './taskVisualChecks';
 import { BriefingSummary, briefingSummary, clipBriefing } from './briefing';
 import { projectBriefing, projectConfiguration, projectSetupHints, workspaceRepoRoot } from './projectRepo';
 import { planSteps, PlanStep } from './taskPlans';
@@ -84,11 +85,15 @@ export interface QuotaHooks {
   /** Review the finished continuation line through the review role. */
   reviewChange(req: ReviewRequest): Promise<ReviewResponse>;
   /** Time allowed for a review, including sequential worker fallbacks. */
-  reviewTimeoutMs?(): number;
+  reviewTimeoutMs?(parts?: number): number;
+  reviewVisual?: VisualReviewer;
 }
 
 export interface ReviewRequest {
   worker: string;
+  lead?: boolean;
+  effort?: Effort;
+  onParts?: (parts: number) => void;
   /** Every worker that contributed to the change, including continuations. */
   authors?: string[];
   task: string;
@@ -136,7 +141,7 @@ function continueOnQuota(): boolean {
 
 type Status = 'queued' | 'running' | 'done' | 'failed' | 'cancelled';
 type LineReason = 'quota' | 'checks' | 'review' | 'resolve' | 'integration';
-interface CheckConfig { command: string; rounds: number; minutes: number }
+interface CheckConfig { command: string; rounds: number; minutes: number; visual?: VisualCheckConfig }
 interface Supervisor { supervisor: number; supervisorStarted?: number; legacyAlive?: boolean }
 interface HostWatch extends Supervisor {
   json?: string; killedPid?: number; cancelAt?: number; cancelled?: boolean; hadSupervisor?: boolean;
@@ -146,6 +151,7 @@ export class TaskStartValidationError extends Error {}
 
 interface ApplyCheckJob {
   ids: string; tree: string; result: string; command: string; started: number;
+  configKey: string;
   cancelled: boolean; child?: ChildProcess; verdict?: CheckResult; done: Promise<void>;
 }
 
@@ -158,6 +164,7 @@ export interface StartOptions {
   role?: string; effort?: Effort; explicitEffort?: Effort; team?: boolean; consented?: boolean;
   tried?: string[]; handedOffFrom?: string; handoffNote?: string; lineReason?: LineReason;
   checks?: boolean; checkConfig?: CheckConfig; review?: boolean;
+  visualInputs?: string[];
   waitUntil?: number; waitReason?: string; routeWorker?: string;
   id?: string; repo?: string; base?: string; overlay?: string; resolves?: string[]; conflictNote?: string; conflictedFiles?: string[]; snapshotNote?: string;
   planId?: string; planKey?: string; planKind?: 'step' | 'integration' | 'checks' | 'review';
@@ -170,6 +177,7 @@ interface Plan {
   reviewEnabled: boolean; review?: TaskReview; checks?: CheckResult; checkConfig: CheckConfig;
   workTask?: string; workKind?: 'integration' | 'checks' | 'review'; fixRound: number;
   reviewRounds?: ReviewRound[];
+  reviewParts?: number;
   reviewWorker?: string;
   notes: string[]; error?: string; applied?: boolean; taskIds: string[];
   deliveredAt?: number;
@@ -241,8 +249,10 @@ interface Task {
   checkConfig?: CheckConfig;
   phase?: 'checking' | 'reviewing';
   checks?: CheckResult;
+  visualInputs?: string[];
   review?: TaskReview;
   reviewRounds?: ReviewRound[];
+  reviewParts?: number;
   /** Created by a review fix round (or a quota continuation of one): its checks are not a first try. */
   afterReview?: boolean;
   /** Persist the gap between recording findings or failed checks and linking a fix. */
@@ -986,6 +996,11 @@ const RUN_INSTRUCTIONS =
   'changes as a diff before anything reaches the user. Finish with a short report: what you changed and why, ' +
   'what you ran to verify it and the results, and anything left open.';
 
+/** What ran for a check: the checks command, the capture command, or visual checks alone. */
+function checkLabel(c: { command?: string; captureCommand?: string }): string {
+  return [c.command, c.captureCommand].filter(Boolean).join(' && ') || '(visual checks)';
+}
+
 export class AgentTasks implements vscode.Disposable {
   private readonly tasks = new Map<string, Task>();
   private readonly plans = new Map<string, Plan>();
@@ -1265,7 +1280,8 @@ export class AgentTasks implements vscode.Disposable {
       runnerError: t.runnerError, quota: t.quota, handedOffTo: t.handedOffTo, handedOffFrom: t.handedOffFrom,
       tried: t.tried, handoffNote: t.handoffNote, lineReason: t.lineReason,
       skipChecks: t.skipChecks, checkConfig: t.checkConfig, phase: t.phase, checks: t.checks, checkFixPending: t.checkFixPending,
-      skipReview: t.skipReview, review: t.review, reviewRounds: t.reviewRounds, afterReview: t.afterReview, fixReason: t.fixReason,
+      visualInputs: t.visualInputs,
+      skipReview: t.skipReview, review: t.review, reviewRounds: t.reviewRounds, reviewParts: t.reviewParts, afterReview: t.afterReview, fixReason: t.fixReason,
       recorded: t.recorded, waitUntil: t.waitUntil, waitReason: t.waitReason, resetWaits: t.resetWaits, routeWorker: t.routeWorker,
       resetRoutePending: t.resetRoutePending, outcomePending: t.outcomePending,
       deliveredAt: t.deliveredAt,
@@ -1377,12 +1393,12 @@ export class AgentTasks implements vscode.Disposable {
   }
 
   private legacyIdleMs(tasks: Task[], plan?: Plan): number {
-    const phaseTimeout = (phase: string | undefined, config: CheckConfig | undefined) =>
+    const phaseTimeout = (phase: string | undefined, config: CheckConfig | undefined, parts = 1) =>
       phase === 'checking' ? (config?.minutes ?? 20) * 60_000 :
-        phase === 'reviewing' ? this.quota?.reviewTimeoutMs?.() ?? INTERNAL_CALL_TIMEOUT_MS : 0;
+        phase === 'reviewing' ? this.quota?.reviewTimeoutMs?.(parts) ?? INTERNAL_CALL_TIMEOUT_MS * (parts > 1 ? Math.ceil(Math.min(8, parts) / 2) + 1 : 1) : 0;
     // Quiet checks and reviewer fallbacks can outlast the ordinary collection grace.
-    return 5 * 60_000 + Math.max(phaseTimeout(plan?.status, plan?.checkConfig),
-      ...tasks.map((t) => phaseTimeout(t.phase, t.checkConfig)));
+    return 5 * 60_000 + Math.max(phaseTimeout(plan?.status, plan?.checkConfig, plan?.reviewParts),
+      ...tasks.map((t) => phaseTimeout(t.phase, t.checkConfig, t.reviewParts)));
   }
 
   private legacyWaitUntil(tasks: Task[]): number {
@@ -1745,7 +1761,9 @@ export class AgentTasks implements vscode.Disposable {
       checkConfig: j.checkConfig && typeof (j.checkConfig as CheckConfig).command === 'string' ? j.checkConfig as CheckConfig : undefined,
       phase: j.phase === 'checking' || j.phase === 'reviewing' ? j.phase : undefined,
       checks: j.checks && typeof (j.checks as CheckResult).command === 'string' && typeof (j.checks as CheckResult).passed === 'boolean' ? j.checks as CheckResult : undefined,
+      visualInputs: Array.isArray(j.visualInputs) ? j.visualInputs.filter((x): x is string => typeof x === 'string') : undefined,
       review: j.review && ['on', 'hold', 'fix'].includes((j.review as TaskReview).mode) && typeof (j.review as TaskReview).ms === 'number' && typeof (j.review as TaskReview).at === 'number' ? j.review as TaskReview : undefined,
+      reviewParts: typeof j.reviewParts === 'number' ? j.reviewParts : undefined,
       reviewRounds: Array.isArray(j.reviewRounds) ? j.reviewRounds as ReviewRound[] : undefined,
       afterReview: j.afterReview === true || undefined,
       fixReason: j.fixReason === 'review' ? 'review' : undefined,
@@ -2054,7 +2072,7 @@ export class AgentTasks implements vscode.Disposable {
       }
       const keep = this.neededByQueued();
       for (const name of fs.readdirSync(this.root())) {
-        if (name === 'plans' || name === 'hosts') continue;
+        if (name === 'plans' || name === 'hosts' || name === 'reviews') continue;
         const dir = path.join(this.root(), name);
         const j = this.readState(dir);
         const ageFrom = typeof j?.launched === 'number' ? j.launched : fs.statSync(dir).mtimeMs;
@@ -2137,7 +2155,16 @@ export class AgentTasks implements vscode.Disposable {
   /** Only the task identified by its consulting connection may supply image files. */
   consultImageScope(id: string): { root: string; allowedRoots: string[] } | undefined {
     const t = this.tasks.get(id);
-    return t?.status === 'running' ? { root: t.worktree, allowedRoots: [t.worktree, t.dir] } : undefined;
+    return t?.status === 'running' ? { root: t.worktree, allowedRoots: [t.worktree, t.dir, ...this.visualInputRoots(t)] } : undefined;
+  }
+
+  /** Fix workers may inspect only the durable visual artifacts of their own task line/plan. */
+  private visualInputRoots(t: Task): string[] {
+    const checks = this.chain(t).map((part) => part.checks);
+    if (t.planId) checks.push(this.plans.get(t.planId)?.checks);
+    return [...new Set([...this.chain(t).flatMap((part) => part.visualInputs ?? []),
+      ...checks.flatMap((check) => check?.visualOut && fs.existsSync(check.visualOut) ? [path.dirname(check.visualOut)] : [])])]
+      .filter((dir) => fs.existsSync(dir));
   }
 
   /**
@@ -2231,6 +2258,7 @@ export class AgentTasks implements vscode.Disposable {
       t.phase === 'checking' ? '_Checking…_' : this.checkSummary(t),
       t.checks ? `Duration: ${Math.round(t.checks.ms / 1000)} s · fix round ${t.checks.round}` : '',
       t.checks?.tail ? details('Output (last part)', fence(t.checks.tail)) : '');
+    if (t.checks?.visual) out.push(visualCheckReport(t.checks.visual));
     const reviewed = t.review ? t : this.latest(t);
     if (reviewed.phase === 'reviewing' || reviewed.review) out.push('## Cross-review',
       reviewed.phase === 'reviewing' ? '_Reviewing…_' : this.reviewReport(reviewed),
@@ -2585,6 +2613,7 @@ export class AgentTasks implements vscode.Disposable {
       role: opts.role, effort: clampEffort(opts.explicitEffort ?? opts.effort, initialSpec.efforts) as Effort | undefined, explicitEffort: opts.explicitEffort, team: opts.team === true,
       tried: opts.tried ?? [worker], handedOffFrom: opts.handedOffFrom, handoffNote: opts.handoffNote,
       lineReason: opts.lineReason, skipChecks: opts.checks === false, checkConfig: opts.checkConfig ?? this.checkSettings(repo),
+      visualInputs: opts.visualInputs ?? predecessor?.visualInputs,
       skipReview: opts.review === false || Boolean(opts.handedOffFrom && pred?.skipReview),
       reviewRounds: opts.handedOffFrom ? predecessor?.reviewRounds?.map((r) => ({ ...r })) : undefined,
       afterReview: opts.lineReason === 'review' || Boolean(opts.handedOffFrom && predecessor?.afterReview) || undefined,
@@ -3112,7 +3141,7 @@ export class AgentTasks implements vscode.Disposable {
       // worktree/prompt directory would have no explicit file-tool deny.
       writeAgySettings(settingsFile, {});
       writeAgySettings(settingsFile, agyConfinedSettings({
-        read: [t.worktree, ...(t.links ?? []).map((name) => path.join(t.worktree, name)), ...(files.spillDir ? [files.spillDir] : [])],
+        read: [t.worktree, ...this.visualInputRoots(t), ...(t.links ?? []).map((name) => path.join(t.worktree, name)), ...(files.spillDir ? [files.spillDir] : [])],
         write: [t.worktree], workspace: t.worktree, mcpServers: t.google?.servers,
       }));
       this.save(t);
@@ -3577,7 +3606,7 @@ export class AgentTasks implements vscode.Disposable {
       t.handoffPending = false;
     }
     t.outcomePending = false;
-    if (t.status === 'done' && !t.cancelling && !t.handedOffTo && t.result && this.chain(t).some((part) => part.files?.length) && !t.skipChecks && t.checkConfig.command) {
+    if (t.status === 'done' && !t.cancelling && !t.handedOffTo && t.result && this.chain(t).some((part) => part.files?.length) && !t.skipChecks && (t.checkConfig.command || t.checkConfig.visual)) {
       await this.runChecks(t);
       return;
     }
@@ -3628,6 +3657,7 @@ export class AgentTasks implements vscode.Disposable {
       command: cfg.get<string>('agentTasks.checks', '').trim(),
       rounds: bounded('agentTasks.checkRounds', 2, 0, 5),
       minutes: bounded('agentTasks.checkMinutes', 20, 1, 120),
+      visual: visualCheckConfig(cfg.get<unknown>('agentTasks.visualChecks')),
     };
   }
 
@@ -3649,17 +3679,20 @@ export class AgentTasks implements vscode.Disposable {
   private checkSummary(t: Task): string {
     const c = t.checks;
     if (!c) return '';
-    const ticks = '`'.repeat(1 + Math.max(0, ...(c.command.match(/`+/g) ?? []).map((s) => s.length)));
+    const shellCommand = checkLabel(c);
+    const ticks = '`'.repeat(1 + Math.max(0, ...(shellCommand.match(/`+/g) ?? []).map((s) => s.length)));
     const pad = ticks.length > 1 ? ' ' : '';
-    const command = `${ticks}${pad}${c.command}${pad}${ticks}`;
+    const command = `${ticks}${pad}${shellCommand}${pad}${ticks}`;
     if (c.error) return `Checks could not run: ${command} — ${c.error}`;
+    if (visualRegressions(c.visual)) return `Checks failed: visual regression${t.handedOffTo && this.tasks.get(t.handedOffTo)?.lineReason === 'checks' ? ` — sent back to the worker (task ${t.handedOffTo})` : ''}.`;
     return c.passed
       ? `Checks passed: ${command} (${Math.round(c.ms / 1000)} s)`
       : `Checks failed${c.round ? ` after ${c.round} fix round${c.round === 1 ? '' : 's'}` : ''}: ${command} exited ${c.exitCode ?? 'without an exit code'}${c.timedOut ? ' (timed out)' : ''}${t.handedOffTo && this.tasks.get(t.handedOffTo)?.lineReason === 'checks' ? ` — sent back to the worker (task ${t.handedOffTo})` : ''}:`;
   }
 
   private checkReport(t: Task): string {
-    return t.checks ? this.checkSummary(t) + (!t.checks.passed && t.checks.tail ? `\n${fence(t.checks.tail)}` : '') : '';
+    return t.checks ? [this.checkSummary(t), !t.checks.passed && t.checks.tail ? fence(t.checks.tail) : '',
+      visualCheckReport(t.checks.visual)].filter(Boolean).join('\n') : '';
   }
 
   private checkHint(t: Task): string {
@@ -3684,23 +3717,33 @@ export class AgentTasks implements vscode.Disposable {
     this.watchCancelRequests(t);
     const started = Date.now();
     const round = this.lineCount(t, 'checks');
+    let checks: CheckResult;
     try {
-      t.checks = await runTaskChecks({
+      checks = await runTaskChecks({
         id: t.id, repo: t.repo, result: t.result!, dir: t.dir,
         cacheRoot: path.join(workingRoot(), 'check-cache'),
         command: config.command, timeoutMs: config.minutes * 60_000, round,
-        cancelled: () => { this.honourCancelRequest(t); return Boolean(t.cancelling); },
+        visual: config.visual, task: t.task, reviewVisual: this.quota?.reviewVisual,
+        cancelled: () => { this.honourCancelRequest(t); return Boolean(t.cancelling || this.disposed); },
         onSpawn: (child) => {
           t.child = child;
           t.pid = child.pid;
           this.save(t);
+          child.once('close', () => {
+            if (t.child !== child) return;
+            t.child = undefined; t.pid = undefined;
+            this.save(t);
+          });
           if (t.cancelling) this.kill(t);
         },
       });
     } catch (err) {
-      t.checks = { command: config.command, passed: false, exitCode: null, timedOut: false,
+      checks = { command: config.command, passed: false, exitCode: null, timedOut: false,
         ms: Date.now() - started, tail: `Checks could not run: ${(err as Error).message}`, round, error: (err as Error).message };
     }
+    // Shutdown aborts checks; leave them pending so the next host reruns them.
+    if (this.disposed) return;
+    t.checks = checks;
     t.pid = undefined;
     t.child = undefined;
     // Keep phase=checking until the result is durable. A restart here rechecks the same commit.
@@ -3724,7 +3767,8 @@ export class AgentTasks implements vscode.Disposable {
     const rounds = t.checkConfig?.rounds ?? 2;
     // A check that couldn't run (c.error) isn't the worker's to fix: report it instead.
     if (c && !c.passed && !c.error && c.round < rounds && !t.cancelling && !t.handedOffTo) {
-      const task = `${t.task}\n\nThe project's checks failed on your result: \`${c.command}\` exited ${c.exitCode ?? 'without an exit code'}${c.timedOut ? ' (timed out)' : ''}. Output (last part):\n${c.tail}\n` +
+      const task = `${t.task}\n\n${this.checkReport(t)}\n` +
+        (c.visual ? 'You can inspect the reference and new images at the paths above, including through delegate with images.\n' : '') +
         'Fix the cause (not the checks), keep the intended change, and report what you changed.';
       await this.startFix(t, 'checks', task, c.round + 1, rounds);
     } else {
@@ -3836,6 +3880,7 @@ export class AgentTasks implements vscode.Disposable {
           report: t.report,
           checks: this.checkSummary(t) || undefined, stat: stat.trim(), diff, taskId: line[0].id,
           previousRounds: previousReviews(t.reviewRounds),
+          onParts: (parts) => { t.reviewParts = parts; this.save(t); },
         }) : { error: 'No review worker is available.', notes: [] };
         review = { mode, ms: Date.now() - started, at: Date.now(), ...result };
       }
@@ -4239,7 +4284,7 @@ export class AgentTasks implements vscode.Disposable {
     const tree = (await git(repo, ['rev-parse', `${result}^{tree}`])).trim();
     let job = this.applyCheckJobs.get(repo);
     let previous: ApplyCheckJob | undefined;
-    if (job && (job.ids !== key || job.tree !== tree || job.command !== config.command)) {
+    if (job && (job.ids !== key || job.tree !== tree || job.configKey !== JSON.stringify(config))) {
       this.stopApplyCheck(job);
       previous = job;
       job = undefined;
@@ -4247,16 +4292,19 @@ export class AgentTasks implements vscode.Disposable {
     if (!job) {
       const checkDir = fs.mkdtempSync(path.join(dir, 'combined-'));
       await retainCommit(repo, `${ref}-checks/${path.basename(checkDir)}`, result);
-      job = { ids: key, tree, result, command: config.command, started: Date.now(), cancelled: false, done: Promise.resolve() };
+      job = { ids: key, tree, result, command: config.command, configKey: JSON.stringify(config), started: Date.now(), cancelled: false, done: Promise.resolve() };
       const running = job;
       this.applyCheckJobs.set(repo, running);
       // Replacement cleanup is part of the job, so it cannot hold the apply queue past the wait limit.
       running.done = (previous?.done ?? Promise.resolve()).then(() => runTaskChecks({ id: key, repo, result, dir: checkDir,
         cacheRoot: path.join(workingRoot(), 'check-cache'), command: config.command,
         timeoutMs: config.minutes * 60_000, round: 0,
+        visual: config.visual, task: `Combined result of ${ids.join(', ')}.\n` + ids.map((id) => this.tasks.get(id)?.task ?? this.plans.get(id)?.title ?? '').join('\n'),
+        reviewVisual: this.quota?.reviewVisual,
         cancelled: () => running.cancelled || this.disposed,
         onSpawn: (child) => {
           running.child = child;
+          child.once('close', () => { if (running.child === child) running.child = undefined; });
           if (running.cancelled || this.disposed) this.stopApplyCheck(running);
         },
       })).then((verdict) => { running.verdict = verdict; }).catch((err) => {
@@ -4264,7 +4312,10 @@ export class AgentTasks implements vscode.Disposable {
           ms: Date.now() - running.started, round: 0, tail: (err as Error).message, error: (err as Error).message };
       }).finally(() => {
         running.child = undefined;
-        try { fs.rmSync(checkDir, { recursive: true, force: true }); }
+        try {
+          // Captures referenced by the verdict must survive until task cleanup.
+          if (!running.verdict?.visualOut) fs.rmSync(checkDir, { recursive: true, force: true });
+        }
         catch (err) { log(`agent apply checks: cleanup failed — ${err}`); }
       });
     }
@@ -4382,8 +4433,10 @@ export class AgentTasks implements vscode.Disposable {
       patch = await git(repo, ['diff', '--binary', snapshot, result]);
       fs.writeFileSync(file, patch, { mode: 0o600 });
     }
-    if ((combined || first.plan) && checks && this.checkSettings(repo).command) {
+    let combinedCheckReport = '';
+    if ((combined || first.plan) && checks && (this.checkSettings(repo).command || this.checkSettings(repo).visual)) {
       const config = this.checkSettings(repo);
+      const checkCommand = config.command || config.visual?.command || 'visual checks';
       const checkDir = fs.mkdtempSync(path.join(dir, 'apply-'));
       try {
         if (!usedMerge) {
@@ -4396,16 +4449,19 @@ export class AgentTasks implements vscode.Disposable {
         }
       } finally { fs.rmSync(checkDir, { recursive: true, force: true }); }
       const currentTree = (await git(repo, ['rev-parse', `${snapshot}^{tree}`])).trim();
-      const planChecked = targets.length === 1 && first.plan?.checks?.passed && first.plan.checks.command === config.command &&
+      const planChecked = targets.length === 1 && first.plan?.checks?.passed && JSON.stringify(first.plan.checkConfig) === JSON.stringify(config) &&
         currentTree === (await git(repo, ['rev-parse', `${first.base}^{tree}`])).trim();
+      let visualReport = visualCheckReport(first.plan?.checks?.visual);
       if (!planChecked) {
         const job = await this.combinedChecks(repo, ids, result, dir, ref, config);
         if (this.disposed || job.cancelled) return { text: 'Combined checks stopped; nothing applied. Call apply_task_changes again.', isError: true };
-        if (!job.verdict) return { text: `Checking the combined result (\`${config.command}\`, ${Math.floor((Date.now() - job.started) / 1000)} s so far); call apply_task_changes again with the same arguments to apply when it passes.` };
+        if (!job.verdict) return { text: `Checking the combined result (\`${checkCommand}\`, ${Math.floor((Date.now() - job.started) / 1000)} s so far); call apply_task_changes again with the same arguments to apply when it passes.` };
         if (!job.verdict.passed) {
-          if (resolve) return this.resolveApply(ids, targets, snapshot!, result, `Combined checks failed: ${job.verdict.command}\n${job.verdict.tail}`);
-          return { text: `Combined checks failed; nothing applied.\n${job.verdict.tail}\nPass resolve: true to have a worker fix the combined result, or checks: false to apply anyway.`, isError: true };
+          if (resolve) return this.resolveApply(ids, targets, snapshot!, result, `Combined checks failed: ${job.verdict.command || checkCommand}\n${job.verdict.tail}\n${visualCheckReport(job.verdict.visual)}`, [],
+            job.verdict.visualOut ? [path.dirname(job.verdict.visualOut)] : []);
+          return { text: `Combined checks failed; nothing applied.\n${job.verdict.tail}\n${visualCheckReport(job.verdict.visual)}\nPass resolve: true to have a worker fix the combined result, or checks: false to apply anyway.`, isError: true };
         }
+        visualReport = visualCheckReport(job.verdict.visual);
         const verifyDir = fs.mkdtempSync(path.join(dir, 'apply-'));
         let latestTree: string;
         try {
@@ -4414,6 +4470,7 @@ export class AgentTasks implements vscode.Disposable {
         } finally { fs.rmSync(verifyDir, { recursive: true, force: true }); }
         if (latestTree !== currentTree) return { text: 'Your files changed during combined checks; nothing applied. Call apply_task_changes again with the same arguments to check the updated result.' };
       }
+      combinedCheckReport = ' Combined checks passed.' + (visualReport ? '\n\n' + visualReport : '');
     }
     if (patch.trim()) {
       try {
@@ -4431,10 +4488,10 @@ export class AgentTasks implements vscode.Disposable {
       else this.savePlan(target.plan);
     }
     this.render();
-    if (!patch.trim()) return { text: `Nothing to apply: ${[...new Set([...ids, ...parts.map((part) => part.id)])].join(', ')} changed no files.${usedMerge ? ' Used a 3-way merge.' : ''}` };
+    if (!patch.trim()) return { text: `Nothing to apply: ${[...new Set([...ids, ...parts.map((part) => part.id)])].join(', ')} changed no files.${usedMerge ? ' Used a 3-way merge.' : ''}${combinedCheckReport}` };
     const files = (await git(repo, ['diff', '--name-only', usedMerge ? snapshot! : first.base, usedMerge ? result : first.result])).trim().split('\n').filter(Boolean);
     log(`agent task ${ids.join(', ')}: applied to ${repo} (${parts.map((part) => part.id).join(' → ')}, ${files.length} files)`);
-    return { text: `Applied ${ids.length > 1 ? 'tasks ' + ids.join(', ') : first.plan ? 'plan ' + first.id : parts.length > 1 ? 'the chain ' + parts.map((part) => part.id).join(' → ') : 'task ' + first.id} to the working tree (not staged): ${files.join(', ')}.${usedMerge ? ' Used a 3-way merge.' : ''}${(combined || first.plan) && checks && this.checkSettings(repo).command ? ' Combined checks passed.' : ''}` };
+    return { text: `Applied ${ids.length > 1 ? 'tasks ' + ids.join(', ') : first.plan ? 'plan ' + first.id : parts.length > 1 ? 'the chain ' + parts.map((part) => part.id).join(' → ') : 'task ' + first.id} to the working tree (not staged): ${files.join(', ')}.${usedMerge ? ' Used a 3-way merge.' : ''}${combinedCheckReport}` };
   }
 
   private markApplied(parts: Task[], seen = new Set<string>()): void {
@@ -4459,12 +4516,12 @@ export class AgentTasks implements vscode.Disposable {
     }
   }
 
-  private async resolveApply(ids: string[], targets: Array<{ id: string; repo: string; parts: Task[]; plan?: Plan }>, base: string, overlay: string, issue: string, conflictedFiles: string[] = []): Promise<{ text: string; isError?: boolean }> {
+  private async resolveApply(ids: string[], targets: Array<{ id: string; repo: string; parts: Task[]; plan?: Plan }>, base: string, overlay: string, issue: string, conflictedFiles: string[] = [], visualInputs?: string[]): Promise<{ text: string; isError?: boolean }> {
     const parts = [...new Map(targets.flatMap((target) => target.parts).map((part) => [part.id, part])).values()];
     const author = parts[parts.length - 1];
     const task = 'Merge these tasks onto the user\'s current files; resolve every conflict marker keeping both sides\' intent; the user\'s side is their current files; build/verify as usual.\n\n' +
       issue + '\n\n' + targets.map((target) => `Task ${target.id}:\n` + target.parts.map((part) => `${clip(part.task, 6000)}\nOriginal report (${part.worker}): ${clip(part.report ?? '(none)', 3000)}`).join('\n\n')).join('\n\n');
-    const next = await this.startRepair(clip(task, 90_000), author?.worker, { id: this.newTaskId(), repo: targets[0].repo, base, overlay, resolves: ids, conflictedFiles, lineReason: 'resolve', role: author?.role ?? 'implement' });
+    const next = await this.startRepair(clip(task, 90_000), author?.worker, { id: this.newTaskId(), repo: targets[0].repo, base, overlay, resolves: ids, conflictedFiles, visualInputs, lineReason: 'resolve', role: author?.role ?? 'implement' });
     const t = this.tasks.get(next.id)!;
     return { text: `${t.status === 'queued' ? 'Queued' : 'Started'} task ${next.id} on ${t.worker} to resolve ${ids.join(', ')}; nothing applied. Call wait_task with task_id "${next.id}".` };
   }
@@ -4774,15 +4831,22 @@ export class AgentTasks implements vscode.Disposable {
     }
     const unresolved = await conflictMarkers(p.repo, p.result, p.conflictedFiles ?? []);
     if (unresolved.length) throw new Error(`Unresolved conflict markers in plan ${p.id}: ${unresolved.join(', ')}.`);
-    if (p.checkConfig.command && !p.checks) {
+    if ((p.checkConfig.command || p.checkConfig.visual) && !p.checks) {
       p.status = 'checking'; this.savePlan(p);
       p.checks = await runTaskChecks({ id: p.id, repo: p.repo, result: p.result, dir: this.planDir(p),
         cacheRoot: path.join(workingRoot(), 'check-cache'), command: p.checkConfig.command,
         timeoutMs: p.checkConfig.minutes * 60_000, round: p.fixRound,
+        visual: p.checkConfig.visual, task: p.title + '\n\n' + p.steps.map((step) => `${step.key}: ${step.task}`).join('\n'),
+        reviewVisual: this.quota?.reviewVisual,
         cancelled: () => p.status === 'cancelled' || this.disposed,
         onSpawn: (child) => {
           this.planCheckChildren.set(p.id, child);
           p.checkPid = child.pid; this.savePlan(p);
+          child.once('close', () => {
+            if (this.planCheckChildren.get(p.id) !== child) return;
+            this.planCheckChildren.delete(p.id);
+            p.checkPid = undefined; this.savePlan(p);
+          });
           if ((p.status === 'cancelled' || this.disposed) && child.pid) killSession(child.pid, 'SIGKILL');
         } });
       this.planCheckChildren.delete(p.id);
@@ -4811,8 +4875,9 @@ export class AgentTasks implements vscode.Disposable {
           const review = this.quota ? await this.quota.reviewChange({ worker: mode === 'fix' || p.reviewRounds?.length ? p.reviewWorker ?? last.worker : last.worker, task: p.title + '\n\n' + p.steps.map((step) => `${step.key}: ${step.task}`).join('\n'),
             authors: [...new Set([...this.currentPlanTasks(p), ...[...p.taskIds, ...(p.integrationTasks ?? [])].map((id) => this.tasks.get(id)).filter((x): x is Task => !!x).flatMap((x) => this.continuationLine(x))].map((part) => part.worker))],
             context: p.context, report: tasks.map((t) => `${t.id}: ${clip(t.report ?? '', 1500)}`).join('\n'),
-            checks: p.checks ? `${p.checks.command}: ${p.checks.passed ? 'passed' : 'failed'}` : undefined,
-            stat, diff, taskId: p.id, previousRounds: previousReviews(p.reviewRounds) }) : { error: 'No review worker is available.', notes: [] };
+            checks: p.checks ? `${checkLabel(p.checks)}: ${p.checks.passed ? 'passed' : 'failed'}` : undefined,
+            stat, diff, taskId: p.id, previousRounds: previousReviews(p.reviewRounds),
+            onParts: (parts) => { p.reviewParts = parts; this.savePlan(p); } }) : { error: 'No review worker is available.', notes: [] };
           if (this.planCancelled(p) || this.disposed) return;
           p.review = { mode, ms: Date.now() - started, at: Date.now(), ...review };
         } catch (err) { p.review = { mode, ms: Date.now() - started, at: Date.now(), error: (err as Error).message }; }
@@ -4845,7 +4910,8 @@ export class AgentTasks implements vscode.Disposable {
   private planFixPrompt(p: Plan): string {
     return `Your starting files ARE the combined plan result.\nFix the cause of the failed combined checks for plan ${p.id}: ${p.title}. Keep every step’s intended change. Build/verify as usual.\n` +
       p.steps.map((step) => `${step.key}: ${clip(step.task, 2000)}`).join('\n') +
-      `\n\nChecks: ${p.checks?.command}\n${p.checks?.tail ?? ''}`;
+      `\n\nChecks: ${p.checks ? checkLabel(p.checks) : ''}\n${p.checks?.tail ?? ''}\n${visualCheckReport(p.checks?.visual)}` +
+      (p.checks?.visual ? '\nYou can inspect the reference and new images at the paths above, including through delegate with images.' : '');
   }
 
   private planReviewFixPrompt(p: Plan): string {
@@ -4921,7 +4987,8 @@ export class AgentTasks implements vscode.Disposable {
     const review = this.reviewReport({ review: p.review, reviewRounds: p.reviewRounds });
     return { text: `Plan ${id}: ${p.status}${this.managedBy(id)}${p.applied ? ' (applied)' : ''} — ${p.title}${p.error ? '\n' + p.error : ''}\n${rows.join('\n')}` +
       (reports ? `\n\n${reports}` : '') + (p.notes.length ? `\n\nIntegration: ${p.notes.join('\n')}` : '') +
-      (p.checks ? `\n\nChecks ${p.checks.passed ? 'passed' : 'failed'}: ${p.checks.command} (round ${p.checks.round})${p.checks.passed ? '' : '\n' + p.checks.tail}` : '') +
+      (p.checks ? `\n\nChecks ${p.checks.passed ? 'passed' : 'failed'}: ${checkLabel(p.checks)} (round ${p.checks.round})${p.checks.passed ? '' : '\n' + p.checks.tail}` : '') +
+      (p.checks?.visual ? '\n' + visualCheckReport(p.checks.visual) : '') +
       (review ? '\n\n' + review : '') + (diff ? '\n\nCombined changes:\n' + diff : '') +
       (diff && p.status === 'done' && !p.applied ? `\nReview the diffs (read them with show_diff before applying); if they should land, call apply_task_changes with task_id "${id}".` : '') +
       (!this.planFinished(p) ? `\nCall wait_plan with plan_id "${id}" again.` : ''), isError: p.status === 'failed' };
@@ -4935,7 +5002,8 @@ export class AgentTasks implements vscode.Disposable {
         return `### ${step.key} · ${link}\n\n${t ? t.worker + ' · ' + t.status : step.role ?? step.worker}\n\n${fence(step.task)}\n\n${t ? this.continuationLine(t).map((part) => part.report ?? '').join('\n\n') : ''}`;
       }), '## Integration', p.notes.join('\n\n'),
       ...this.planTasks(p).filter((t) => t.planKind !== 'step').map((t) => `Task ${t.id} · ${t.worker} · ${t.planKind} · ${t.status}`),
-      '## Checks', p.checks ? `${p.checks.command}: ${p.checks.passed ? 'passed' : 'failed'}\n\n${fence(p.checks.tail)}` : p.status === 'checking' ? 'Checking…' : 'No checks yet.',
+      '## Checks', p.checks ? `${checkLabel(p.checks)}: ${p.checks.passed ? 'passed' : 'failed'}\n\n${fence(p.checks.tail)}` : p.status === 'checking' ? 'Checking…' : 'No checks yet.',
+      visualCheckReport(p.checks?.visual),
       '## Cross-review', ...((p.reviewRounds?.length ?? 0) > 0
         ? [reviewHistory(p.reviewRounds), ...p.reviewRounds!.map((r) => `### Round ${r.round}\n\n${this.reviewReport({ review: r })}${r.answer ? `\n\nWorker's answer:\n${r.answer}` : ''}`)]
         : [p.review ? this.reviewReport({ review: p.review }) : p.status === 'reviewing' ? 'Reviewing…' : 'No review yet.']),

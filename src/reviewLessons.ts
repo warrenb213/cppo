@@ -37,20 +37,22 @@ export function parseReviewFindings(text: string): ReviewFinding[] {
   return findings;
 }
 
-function reviewKey(repo: string, review: ReviewText): string {
-  return createHash('sha256').update(JSON.stringify([repo, review.at, review.reviewer, review.verdict, review.text])).digest('hex');
+function reviewKey(repo: string, review: ReviewText, change?: string): string {
+  return createHash('sha256').update(JSON.stringify([repo, review.at, review.reviewer, review.verdict, review.text, ...(change ? [change] : [])])).digest('hex');
 }
 
 function sourceReviews(source: ReviewSource, id = source.id): LessonReview[] {
   const repo = repoIdentity(source.repo);
+  // Each lead review is a new change, even if identical results finish together.
+  const key = (review: ReviewText) => reviewKey(repo, review, source.id.startsWith('r') ? source.id : undefined);
   const rounds = (source.reviewRounds ?? []).filter((r) => r && typeof r === 'object');
   const reviews = rounds.map((review, i) => ({ review, round: i + 1 }));
-  if (source.review && !rounds.some((r) => reviewKey(repo, r) === reviewKey(repo, source.review!))) {
+  if (source.review && !rounds.some((r) => key(r) === key(source.review!))) {
     reviews.push({ review: source.review, round: rounds.length + 1 });
   }
   return reviews.flatMap(({ review, round }) => !review.error && typeof review.text === 'string' && review.text &&
     ['clean', 'issues', 'unclear'].includes(review.verdict ?? '') && Number.isFinite(review.at)
-    ? [{ key: reviewKey(repo, review), repo, id, at: review.at, round, verdict: review.verdict!, findings: parseReviewFindings(review.text) }] : []);
+    ? [{ key: key(review), repo, id, at: review.at, round, verdict: review.verdict!, findings: parseReviewFindings(review.text) }] : []);
 }
 
 /** Only task/plan metadata is opened; task configs and provider files are never read. */

@@ -478,7 +478,8 @@ export function callCodexWorker(
   context: string | undefined,
   timeoutMs: number,
   effort?: string,
-  images: ConsultImage[] = []
+  images: ConsultImage[] = [],
+  signal?: AbortSignal
 ): Promise<{ text: string; inputTokens?: number; outputTokens?: number; ms: number }> {
   const prompt = `${system}\n\n<task>\n${task}\n</task>${context ? `\n\n<context>\n${context}\n</context>` : ''}`;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cpa-codex-'));
@@ -504,6 +505,7 @@ export function callCodexWorker(
   ];
   const started = Date.now();
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) { fs.rmSync(dir, { recursive: true, force: true }); reject(new Error('Visual checks cancelled.')); return; }
     const child = spawn(ctx.bin, args, { cwd: dir, env: runEnv(ctx), stdio: ['pipe', 'pipe', 'pipe'] });
     let buf = '';
     let err = '';
@@ -512,6 +514,8 @@ export function callCodexWorker(
     let outTok = 0;
     let failed: string | undefined;
     const timer = setTimeout(() => child.kill('SIGKILL'), timeoutMs);
+    const abort = () => child.kill('SIGKILL');
+    signal?.addEventListener('abort', abort, { once: true });
     const onLine = (line: string) => {
       let ev: CodexEvent;
       try {
@@ -538,12 +542,15 @@ export function callCodexWorker(
     child.stderr.on('data', (d: Buffer) => (err = (err + d.toString()).slice(-4000)));
     child.on('error', (e) => {
       clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
       fs.rmSync(dir, { recursive: true, force: true });
       reject(e);
     });
     child.on('close', (code) => {
       clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
       fs.rmSync(dir, { recursive: true, force: true });
+      if (signal?.aborted) { reject(new Error('Visual checks cancelled.')); return; }
       if (buf.trim()) onLine(buf);
       if (failed || (!text && code !== 0)) {
         const last = err.trim().split('\n').filter((l) => !/bubblewrap/i.test(l)).slice(-2).join(' ');

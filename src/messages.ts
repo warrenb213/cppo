@@ -77,9 +77,13 @@ export async function messagesRequest(
   provider: string,
   started: number,
   timeoutMs: number,
-  idleMs = 90_000
+  idleMs = 90_000,
+  signal?: AbortSignal
 ): Promise<MessagesReply> {
   const controller = new AbortController();
+  const cancel = () => controller.abort();
+  signal?.addEventListener('abort', cancel, { once: true });
+  if (signal?.aborted) cancel();
   let reason: 'stalled' | 'gave up' | undefined;
   const abort = (why: typeof reason) => { reason ??= why; controller.abort(); };
   const remaining = timeoutMs - (Date.now() - started);
@@ -210,6 +214,7 @@ export async function messagesRequest(
   } finally {
     clearTimeout(overall);
     clearTimeout(idle);
+    signal?.removeEventListener('abort', cancel);
     // message_stop can precede EOF; do not leave a provider connection open.
     stream?.destroy();
     response?.destroy();

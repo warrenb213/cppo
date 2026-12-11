@@ -21,7 +21,7 @@ function poll(endpointFile: string, ids: string[], any: boolean, deadline: numbe
       res.on('error', reject);
       res.on('end', () => {
         if (res.statusCode === 401 || res.statusCode === 403) return reject(new WaitError('authorization failed', 2));
-        if (res.statusCode === 404) return reject(new WaitError('unknown task or plan id', 2));
+        if (res.statusCode === 404) return reject(new WaitError('unknown task, plan or review id', 2));
         if (res.statusCode !== 200) return reject(new WaitError('server could not wait for these ids', 1));
         try {
           const reply = JSON.parse(raw) as WaitReply;
@@ -58,7 +58,7 @@ async function main(): Promise<void> {
     else if (args[i].startsWith('-')) throw new WaitError('usage: cppo-wait <id> [<id>…] [--any]', 2);
     else ids.push(args[i]);
   }
-  if (!endpoint || !ids.length) throw new WaitError('usage: cppo-wait <id> [<id>…] [--any]', 2);
+  if (!endpoint || !ids.length || ids.some((id) => !/^[tpr][a-z0-9]{9,}$/.test(id))) throw new WaitError('usage: cppo-wait <id> [<id>…] [--any]', 2);
   const unique = [...new Set(ids)];
   const deadline = Date.now() + 8 * 60 * 60_000;
   let unavailableSince: number | undefined;

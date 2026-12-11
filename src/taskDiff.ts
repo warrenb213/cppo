@@ -12,9 +12,9 @@ function gitPath(value: string): string {
   return Buffer.from(bytes).toString('utf8');
 }
 
-interface FileDiff { text: string; paths: string[]; added: number; removed: number; binary: boolean }
+export interface FileDiff { text: string; paths: string[]; added: number; removed: number; binary: boolean }
 
-function fileDiffs(diff: string): FileDiff[] {
+export function fileDiffs(diff: string): FileDiff[] {
   return diff.split(/(?=^diff --git )/m).filter((text) => text.startsWith('diff --git ')).map((text) => {
     const lines = text.split('\n');
     const header = lines[0].slice('diff --git '.length);
