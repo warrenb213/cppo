@@ -1202,6 +1202,32 @@ export class AgentTasks implements vscode.Disposable {
     return path.join(workingRoot(), 'agent-tasks');
   }
 
+  /** Updates replace a shared CLI: include tasks owned by other windows and detached runs. */
+  async hasRunningClient(runner: 'codex' | 'google'): Promise<boolean> {
+    if ([...this.tasks.values()].some((t) => t.runner === runner && t.status === 'running')) return true;
+    let entries: fs.Dirent[];
+    try { entries = await fs.promises.readdir(this.root(), { withFileTypes: true }); }
+    catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw err;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      try {
+        const state = JSON.parse(await fs.promises.readFile(path.join(this.root(), entry.name, 'task.json'), 'utf8'));
+        if (state.runner !== runner || state.status !== 'running') continue;
+        if (typeof state.pid === 'number' && Number.isSafeInteger(state.pid) && state.pid > 0) {
+          try { process.kill(state.pid, 0); }
+          catch (err) { if ((err as NodeJS.ErrnoException).code === 'ESRCH') continue; }
+        }
+        return true;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      }
+    }
+    return false;
+  }
+
   private handoffLine(t: Task): Task[] {
     const line = [t];
     const seen = new Set([t.id]);

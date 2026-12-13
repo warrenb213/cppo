@@ -214,6 +214,10 @@ export class StatusBarManager implements vscode.Disposable {
         provider ? ` · ${provider.name}` : ''
       }${tasks?.active ? ` · $(sync~spin) ${tasks.active}` : ''}`;
       const workers = this.providers.workers();
+      const clientVersions = [...new Map(workers.map((w) => [w.providerId, w])).values()].flatMap((w) => {
+        const version = w.providerId !== provider?.id ? this.providers.clientVersion(w.providerId) : undefined;
+        return version ? [`${w.providerName}: ${version}`] : [];
+      });
       // The tooltip doubles as the action menu: VSCode cannot anchor a real
       // menu to a status bar item, but a trusted-markdown hover CAN hold
       // command links — so the actions appear right above the button.
@@ -250,6 +254,7 @@ export class StatusBarManager implements vscode.Disposable {
                 provider.kind === 'codex' ? 'an OpenAI API key, per token, through the local proxy' : `\`${provider.baseUrl}\``
               }) — the Anthropic login stays saved but unused until you switch back.` +
               (describeModels(provider) ? `\n\nModels: ${describeModels(provider)}` : '') +
+              (this.providers.clientVersion(provider.id) ? `\n\n${this.providers.clientVersion(provider.id)}` : '') +
               (provider.extraModels?.length && provider.kind !== 'codex'
                 ? ` · plus ${provider.extraModels.length} non-Claude through the local proxy`
                 : '')
@@ -263,6 +268,7 @@ export class StatusBarManager implements vscode.Disposable {
               })
               .join(', ')}`
           : '',
+        ...clientVersions,
         tasks?.lines.length ? `**Agent tasks**${tasks.active ? ` — ${tasks.active} active` : ''}\n\n${tasks.lines.map((l) => `- ${l}`).join('\n')}` : '',
         `Accounts saved: **${unique.length}**${
           this.binding.rememberedForFolder() ? ' · _auto-selected: this folder used it last time_' : ''

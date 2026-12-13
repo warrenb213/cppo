@@ -44,6 +44,19 @@ import { visionAnswerMatches, visionProbe, visionRefusal, type VisionCheck, type
  * when the window closes. New Claude Code sessions pick it up.
  */
 
+/**
+ * A task's worker may since have been switched off (e.g. a newer model replaced it). Its id is "<provider slug>/<model>",
+ * and the provider's other enabled workers share that prefix, which is enough to keep the review independent of it.
+ */
+function retiredWorker(id: string, workers: Worker[]): { id: string; providerId: string; model: string; providerName: string } | undefined {
+  const slash = id.indexOf('/');
+  if (slash <= 0 || slash === id.length - 1) return undefined;
+  const prefix = id.slice(0, slash + 1);
+  const sibling = workers.find((w) => w.id.startsWith(prefix));
+  // With no sibling left, nothing enabled shares its provider; the prefix stands in as a unique id.
+  return { id, providerId: sibling?.providerId ?? `retired:${prefix}`, model: id.slice(slash + 1), providerName: sibling?.providerName ?? id.slice(0, slash) };
+}
+
 export interface Worker {
   /** Stable handle the lead passes to `delegate`, e.g. "zai/glm-5.3". */
   id: string;
@@ -88,6 +101,7 @@ export interface Worker {
 
 export interface WorkerSource {
   workers(): Worker[];
+  clientVersion?(providerId: string): string | undefined;
   keyFor(providerId: string): Promise<string | undefined>;
   /** The account's own Claude Code directory (its store — never a window's working dir, which may carry a gateway). */
   loginDir(): string | undefined;
@@ -964,8 +978,12 @@ export class DelegateServer implements vscode.Disposable {
       const ws = this.source.workers();
       const cards = this.scorecards();
       const lessons = await this.briefingLessonsLine?.();
+      const clients = [...new Map(ws.map((w) => [w.providerId, w])).values()].flatMap((w) => {
+        const version = this.source.clientVersion?.(w.providerId);
+        return version ? [`- ${w.providerName}: ${version}`] : [];
+      });
       const list = ws.map((w) => `- ${w.id}: ${w.note} (${w.providerName}, model ${w.model}${w.effort ? `, effort: ${w.effort}` : ''})${w.can?.vision ? ` — sees images (${w.visionSource ?? 'name'})` : w.visionSource === 'unchecked' ? ' — images not checked yet' : ''}${w.agent ? w.noShell ? ' — agent tasks: edit-only, no shell; the lead runs checks' : ' — agent tasks: edits and commands' : ''}\n  ${roleStatsLine(cards, w.id)}`).join('\n') || 'No workers are enabled.';
-      return text(list + (lessons ? `\n\n${lessons}` : ''));
+      return text(list + (clients.length ? `\n\nClients:\n${clients.join('\n')}` : '') + (lessons ? `\n\n${lessons}` : ''));
     }
     if (name === 'provider_usage') return text(await this.usageReport());
     if (name === 'get_briefing') {
@@ -1201,7 +1219,7 @@ export class DelegateServer implements vscode.Disposable {
     const started = Date.now();
     const workers = this.source.workers();
     const author = req.lead ? workers.find((w) => w.kind === 'login') ??
-      { id: 'lead', providerId: '__login__', model: 'lead', providerName: LOGIN_PROVIDER } : workers.find((w) => w.id === req.worker);
+      { id: 'lead', providerId: '__login__', model: 'lead', providerName: LOGIN_PROVIDER } : workers.find((w) => w.id === req.worker) ?? retiredWorker(req.worker, workers);
     if (!author) return { error: `Task worker ${req.worker} is no longer available; its provider can't be identified.`, notes: [] };
     const routed = await this.route({ role: 'review' }, 'answer');
     if ('error' in routed) return { error: routed.error, notes: [] };

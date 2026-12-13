@@ -24,6 +24,7 @@ import { startLease } from './lease';
 import { editProjectBriefing } from './projectRepo';
 import { ProjectSetup } from './projectSetupCommand';
 import { BriefingLessons } from './briefingLessons';
+import { ClientUpdates } from './clientUpdatesUI';
 
 /**
  * Everything this extension does rests on Linux semantics that we verified:
@@ -342,6 +343,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }
   );
   const workers: DelegateServer = new DelegateServer(providers, () => providers.ownConfigDir(), agentTasks);
+  const clientUpdates = new ClientUpdates(workingRoot(), {
+    kinds: () => providers.clientUpdateKinds(),
+    running: (kind) => agentTasks.hasRunningClient(kind),
+    refreshModels: (kind) => providers.refreshClientModels(kind),
+    changed: () => providers.onDidChange.fire(),
+  });
+  providers.clientUpdates = clientUpdates;
   const projectSetup = new ProjectSetup(context, agentTasks, workers, () => {
     const own = providers.ownConfigDir();
     return [...(own ? [own] : []), ...registry.list().map((a) => a.dir), ...allWorkingDirs()];
@@ -350,8 +358,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   workers.briefingLessonsLine = () => briefingLessons.metricLine();
   const transcripts: Transcripts = new Transcripts(agentTasks, workers);
   statusBar.setAgentTasks(agentTasks, transcripts, workers.onDidConsult.event);
-  context.subscriptions.push(workers, agentTasks, transcripts, briefingLessons);
+  context.subscriptions.push(workers, agentTasks, transcripts, briefingLessons, clientUpdates);
   context.subscriptions.push(
+    providers.onDidChange.event(() => clientUpdates.checkDue()),
     providers.onDidChange.event(() => projectSetup.offer()),
     vscode.workspace.onDidChangeWorkspaceFolders(() => projectSetup.offer()),
     vscode.workspace.onDidGrantWorkspaceTrust(() => projectSetup.offer())
@@ -359,6 +368,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   void providers.migrate().then(async () => {
     // Keys and this window's provider, left by CPPO's old name where we can't read them.
     await providers.adoptFromOldExtension().catch((err) => log(`adopting from Claude Parallel Accounts failed: ${(err as Error).message}`));
+    clientUpdates.checkDue();
     await providers.sync();
     await workers.reconcile();
     workers.startVisionChecks();

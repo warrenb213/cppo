@@ -5,6 +5,7 @@ import * as os from 'os';
 import { hasCredentials } from './accounts';
 import { workingRoot } from './workdir';
 import { log } from './log';
+import { reserveHostLock } from './hostLock';
 
 /**
  * The extension's persistent state, kept on THIS host's disk.
@@ -107,6 +108,31 @@ export class HostState {
     }
   }
 
+  /**
+   * Serialise read-modify-write across this host's windows. Best effort: state writes never failed before the lock
+   * existed, and accounts and activation depend on them, so if the lock can't be taken promptly the write goes ahead.
+   */
+  private transaction<T>(run: () => T): T {
+    let lock: ReturnType<typeof reserveHostLock> | undefined;
+    try {
+      lock = reserveHostLock(`${statePath()}.locks`);
+      const deadline = Date.now() + 1000;
+      // Activation and secret-key naming need writes to remain synchronous.
+      const wait = new Int32Array(new SharedArrayBuffer(4));
+      while (!lock.ready()) {
+        if (Date.now() >= deadline) { log('host state lock busy for 1 s; writing without it'); break; }
+        Atomics.wait(wait, 0, 0, 10);
+      }
+    } catch (err) {
+      log(`host state lock unavailable (${err instanceof Error ? err.message : String(err)}); writing without it`);
+    }
+    try {
+      return run();
+    } finally {
+      try { lock?.release(); } catch { /* A stale record is cleaned up by the next owner. */ }
+    }
+  }
+
   private write(state: Partial<Record<HostStateKey, unknown>>): void {
     const file = statePath();
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
@@ -145,7 +171,7 @@ export class HostState {
       } catch {
         /* no backup yet */
       }
-      if (stale) this.write(this.read());
+      if (stale) this.transaction(() => this.write(this.read()));
     } catch {
       /* no main file (nothing to back up), or unreadable — read() handles those */
     }
@@ -160,10 +186,24 @@ export class HostState {
 
   /** Mirrors Memento.update, so callers read the same as with globalState. */
   async update(key: HostStateKey, value: unknown): Promise<void> {
-    const state = this.read();
-    if (value === undefined) delete state[key];
-    else state[key] = value;
-    this.write(state);
+    this.transaction(() => {
+      const state = this.read();
+      if (value === undefined) delete state[key];
+      else state[key] = value;
+      this.write(state);
+    });
+  }
+
+  /** Read and change one value within the same host-wide transaction. */
+  modify<T>(key: HostStateKey, fallback: T, change: (value: T) => boolean): boolean {
+    return this.transaction(() => {
+      const state = this.read();
+      const value = (state[key] as T | undefined) ?? fallback;
+      if (!change(value)) return false;
+      state[key] = value;
+      this.write(state);
+      return true;
+    });
   }
 
   /**
@@ -208,7 +248,12 @@ export class HostState {
     };
     if (last && names.has(last)) state['claudeProfiles.lastAccount'] = last;
     try {
-      this.write(state);
+      const migrated = this.transaction(() => {
+        if (fs.existsSync(statePath()) || fs.existsSync(backupPath())) return false;
+        this.write(state);
+        return true;
+      });
+      if (!migrated) return;
       log(
         `migrated state to this host: accounts=${accounts.length} forgotten=${forgotten.length} ` +
           `repos=${Object.keys(repos).length} last=${state['claudeProfiles.lastAccount'] ?? '(none)'}`

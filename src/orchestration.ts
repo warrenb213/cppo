@@ -156,7 +156,11 @@ export class OrchestrationPanel {
       const next = successor(entry.worker, offers);
       if (next) successors[entry.worker] = next;
     }
-    const providers = [...new Set(offers.map((o) => o.providerName))].map((name) => ({ name, usage: book.get(name), plan: offers.some((o) => o.providerName === name && o.kind === 'google') ? 'Google AI plan' : undefined }));
+    const providers = [...new Set(offers.map((o) => o.providerName))].map((name) => ({
+      name, usage: book.get(name),
+      plan: offers.some((o) => o.providerName === name && o.kind === 'google') ? 'Google AI plan' : undefined,
+      client: this.deps.providers.clientVersion(offers.find((o) => o.providerName === name)!.providerId),
+    }));
     void this.panel.webview.postMessage({
       type: 'state',
       account: this.deps.account(),
@@ -288,6 +292,7 @@ function renderInventory() {
   const level = (o) => o.effort ? $('span', { class: 'badge', title: "Its own thinking level — used when the lead names it, and by role entries set to “worker's level”. Change it under Edit or Remove a Provider → Workers" }, 'effort ' + o.effort) : null;
   const provs = S.providers.map((p) => $('div', { class: 'card' },
     $('div', { class: 'row' }, $('b', {}, p.name), (p.usage && p.usage.plan) || p.plan ? $('span', { class: 'badge' }, (p.usage && p.usage.plan) || p.plan) : null),
+    p.client ? $('div', { class: 'muted' }, p.client) : null,
     $('table', {}, ...S.offers.filter((o) => o.providerName === p.name).map((o) => $('tr', { class: o.unavailable ? 'err' : '' }, $('td', {}, $('b', {}, o.model)), $('td', {}, ...caps(o)), $('td', {}, status(o), ' ', level(o), o.unavailable ? ' — ' + o.unavailable : '', ...o.limits.map((l) => $('div', { class: 'muted' }, l)))))),
     p.usage ? $('div', {}, ...p.usage.windows.map((x) => $('div', { class: 'row' }, $('span', { class: 'muted' }, x.label), $('div', { class: 'track' }, $('div', { class: 'bar', style: 'width:' + Math.min(100, x.usedPct) + '%' })), $('span', { class: x.usedPct >= 90 ? 'warn' : '' }, Math.round(x.usedPct) + '%'), x.resetsAt ? $('span', { class: 'muted' }, 'resets in ' + until(x.resetsAt)) : null)), $('div', { class: 'muted' }, p.usage.source)) : $('div', { class: 'muted' }, p.name === 'Anthropic login' ? "No usage report from Claude Code yet — it caches one as you use it (/usage)." : 'No plan usage reported.')));
   inv.replaceChildren($('div', { class: 'grid' }, acct, ...provs),

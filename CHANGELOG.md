@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.35.0 — 2026-12-12
+
+- **New models can need a newer client.** CPPO checks the Codex and Antigravity CLIs used by enabled providers once a day and in the background after *Refresh models*. Provider details and `list_workers` show the last successful version reading for the resolved binary and any newer release; a notice explains why updating can unlock more models. Each release is announced once per host, with *What's new* and *Skip this version* actions. *Update now* stays available for skipped releases.
+- **Updates run only when you choose Update now**, visibly in a new terminal. CPPO recognizes npm and Homebrew Codex installs, uses Antigravity's own updater, and opens release notes for other Codex installs. For npm installs it keeps the existing prefix and falls back to npm on PATH if needed. It allows one update per resolved installation across windows, warns about running agent tasks first, then re-reads the version and refreshes provider models when the update command finishes, keeping its terminal output available. Choosing *Done* early leaves monitoring active.
+- **Optional anonymous version checks.** `cppo.clientUpdates.check` is a machine setting that defaults to on. Only public npm release metadata and Antigravity's GitHub changelog are requested, with no account or project data. Results and notification choices stay in an owner-only cache on this host. Checks also work in Restricted Mode and can be turned off entirely.
+- **Cross-review still runs after you switch a model off.** A task finished by a worker you've since disabled (e.g. after moving a provider to newer models) was left unreviewed with "its provider can't be identified". CPPO now recognises the provider from the worker's name and keeps the review independent of it.
+
 ## 1.34.2 — 2026-12-11
 
 - **Briefing lesson suggestions stay on the machine they belong to.** Pending suggestions, rejected lessons and the reminder timing are now kept per repo in this host's `~/.claude-windows/.state.json`, like accounts and providers. Before, they were in VS Code's own storage, which every Remote-SSH host shares: lessons you rejected on one machine could be hidden on another with a repo at the same path. Each repo's existing record is adopted once on upgrade.

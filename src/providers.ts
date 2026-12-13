@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as crypto from 'crypto';
+import { isDeepStrictEqual } from 'util';
 import { AGY_INSTALL_COMMAND, AgyContext, AgyModel, agyBinary, agyHome, agyImageSupport, agyInstallBlockers, agyModels, agySignedIn, agySignInCommand, findOrphanAgyHomes } from './agy';
 import { WindowBinding } from './binding';
 import { LOGIN_PROVIDER } from './delegate';
@@ -15,6 +16,8 @@ import { readIdentity } from './accounts';
 import { allWorkingDirs, workingRoot } from './workdir';
 import { NOTICE_KEY } from './setupWizard';
 import { log } from './log';
+import type { ClientKind } from './clientUpdates';
+import type { ClientUpdates } from './clientUpdatesUI';
 import { CatalogModel, Family, FAMILIES, fetchCatalog, modelSettings, newest, OtherModel, toAnthropic, fetchZaiModels, ZaiModel, zaiVersion } from './modelCatalog';
 import { ensureProxy, install, isInstalled, ProxyHandle, proxyConfig, proxyLogFile, proxyPort, stopProxy } from './litellm';
 import {
@@ -717,6 +720,23 @@ export interface ModelOffer {
 }
 
 export class ProviderManager implements vscode.Disposable, WorkerSource {
+  clientUpdates?: ClientUpdates;
+
+  /** Providers have no separate enable switch: workers or chat models make a client in use. */
+  clientUpdateKinds(): ClientKind[] {
+    const all = this.state.get<Record<string, Provider[]>>('claudeProfiles.providers', {});
+    const active = this.active()?.id;
+    return [...new Set(Object.values(all).flat().flatMap((p) =>
+      (p.kind === 'codex' || p.kind === 'google') &&
+      (p.workers?.length || p.agentWorkers?.length || p.extraModels?.length || p.id === active) ? [p.kind] : []
+    ))];
+  }
+
+  clientVersion(providerId: string): string | undefined {
+    const p = this.list().find((p) => p.id === providerId);
+    return p?.kind === 'codex' || p?.kind === 'google' ? this.clientUpdates?.detail(p.kind) : undefined;
+  }
+
   /** Fires when this window's provider, or its definition, changes. */
   readonly onDidChange = new vscode.EventEmitter<void>();
   readonly onDidChangeVision = new vscode.EventEmitter<void>();
@@ -774,11 +794,27 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
     });
     // Migrate against the old workers, before the edit can remove them.
     const roles = this.rolePolicy();
-    list.sort((a, b) => a.name.localeCompare(b.name));
-    const all = this.state.get<Record<string, Provider[]>>('claudeProfiles.providers', {});
-    if (list.length > 0) all[email] = list;
-    else delete all[email];
-    await this.state.update('claudeProfiles.providers', all);
+    this.state.modify<Record<string, Provider[]>>('claudeProfiles.providers', {}, (all) => {
+      const oldById = new Map(previous.map((p) => [p.id, p]));
+      const edits = new Map(list.map((p) => [p.id, p]));
+      // Apply this edit to the current list, including any concurrent catalog refresh.
+      const merged = (all[email] ?? []).flatMap((current) => {
+        const old = oldById.get(current.id);
+        const edit = edits.get(current.id);
+        if (!old) return [current];
+        if (!edit) return [];
+        const fields = new Set([...Object.keys(old), ...Object.keys(edit)] as Array<keyof Provider>);
+        const patch = Object.fromEntries(Array.from(fields)
+          .filter((field) => !isDeepStrictEqual(old[field], edit[field]))
+          .map((field) => [field, edit[field]]));
+        return [{ ...current, ...patch }];
+      });
+      const ids = new Set(merged.map((p) => p.id));
+      merged.push(...list.filter((p) => !oldById.has(p.id) && !ids.has(p.id)));
+      if (merged.length) all[email] = merged.sort((a, b) => a.name.localeCompare(b.name));
+      else delete all[email];
+      return true;
+    });
     await this.pruneRoles(before, roles);
     if (list.some((p) => {
       const old = previous.find((x) => x.id === p.id);
@@ -1132,6 +1168,10 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
   async codexContext(providerId: string): Promise<CodexContext | undefined> {
     const p = this.list().find((x) => x.id === providerId);
     if (!p || !isCodex(p)) return undefined;
+    return this.codexProviderContext(p);
+  }
+
+  private async codexProviderContext(p: Provider): Promise<CodexContext | undefined> {
     const bin = await codexBinary();
     if (!bin) return undefined;
     const efforts = Object.fromEntries((p.codexModels ?? []).filter((m) => m.efforts?.length).map((m) => [m.id, m.efforts!]));
@@ -1149,10 +1189,62 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
   async googleContext(providerId: string): Promise<AgyContext | undefined> {
     const p = this.list().find((x) => x.id === providerId);
     if (!p || !isGoogle(p)) return undefined;
+    return this.googleProviderContext(p);
+  }
+
+  private async googleProviderContext(p: Provider): Promise<AgyContext | undefined> {
     const bin = await agyBinary();
     if (!bin) return undefined;
     const own = !sharesUserGoogle(p);
     return { bin, home: own ? agyHome(workingRoot(), p.id) : undefined, own };
+  }
+
+  /** A client update affects every enabled provider on this host, across accounts. */
+  async refreshClientModels(kind: ClientKind): Promise<void> {
+    const all = this.state.get<Record<string, Provider[]>>('claudeProfiles.providers', {});
+    // Same eligibility as clientUpdateKinds(): providers with workers or models, or this window's active one.
+    const active = this.active()?.id;
+    let failed = false;
+    for (const [email, providers] of Object.entries(all)) {
+      for (const p of providers) {
+        if (p.kind !== kind || !(p.workers?.length || p.agentWorkers?.length || p.extraModels?.length || p.id === active)) continue;
+        try {
+          let patch: Pick<Provider, 'codexModels' | 'googleModels' | 'googleModelsAt'>;
+          if (kind === 'codex') {
+            const ctx = await this.codexProviderContext(p);
+            if (!ctx) throw new Error('Codex is not available');
+            patch = { codexModels: await codexModels(ctx) };
+            if (ctx.auth === 'api-key' && await this.keyFor(p.id) !== ctx.env.CODEX_API_KEY) {
+              throw new Error('Codex API key changed during model lookup');
+            }
+          } else {
+            const ctx = await this.googleProviderContext(p);
+            if (!ctx) throw new Error('Antigravity is not available');
+            const catalog = await agyModels(ctx);
+            if (!catalog.signedIn) throw new Error(catalog.message ?? 'Google AI is not signed in');
+            patch = { googleModels: catalog.models, googleModelsAt: Date.now() };
+          }
+          const saved = this.state.modify<Record<string, Provider[]>>('claudeProfiles.providers', {}, (current) => {
+            const list = current[email];
+            const index = list?.findIndex((x) => x.id === p.id) ?? -1;
+            if (index < 0) return false;
+            const target = list[index];
+            if (target.kind !== kind || (kind === 'codex'
+              ? (target.codexAuth ?? 'chatgpt') !== (p.codexAuth ?? 'chatgpt') || sharesUserCodex(target) !== sharesUserCodex(p)
+              : sharesUserGoogle(target) !== sharesUserGoogle(p))) return false;
+            list[index] = { ...target, ...patch };
+            return true;
+          });
+          if (!saved) throw new Error('Provider or its sign-in settings changed during model lookup');
+        } catch (err) {
+          failed = true;
+          log(`client versions: ${p.name} model refresh failed — ${err}`);
+        }
+      }
+    }
+    this.onDidChange.fire();
+    this.onDidChangeVision.fire();
+    if (failed) throw new Error('Some provider model lists could not be refreshed');
   }
 
   googleModels(providerId: string): AgyModel[] {
@@ -1816,6 +1908,7 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
             : p.preset
               ? PRESETS[p.preset].label
               : p.baseUrl,
+        detail: this.clientVersion(p.id),
         provider: p,
       })),
       { label: '$(add) Add a provider…', add: true },
@@ -2901,6 +2994,7 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
         ...providers.map((p) => ({
           label: p.name,
           description: describeKind(p),
+          detail: this.clientVersion(p.id),
           provider: p as Provider | undefined,
           id: p.id,
         })),
@@ -2912,8 +3006,11 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
     const target = chosen.provider;
     if (!target) return;
 
-    type Action = 'test' | 'workers' | 'key' | 'url' | 'auth' | 'models' | 'others' | 'refresh' | 'proxylog' | 'betas' | 'rename' | 'remove' | 'signin' | 'codexmodels' | 'chatmodels' | 'codexhome' | 'googlehome' | 'googlemodels';
+    type Action = 'test' | 'workers' | 'key' | 'url' | 'auth' | 'models' | 'others' | 'refresh' | 'proxylog' | 'betas' | 'rename' | 'remove' | 'signin' | 'codexmodels' | 'chatmodels' | 'codexhome' | 'googlehome' | 'googlemodels' | 'clientupdate';
     type ActionItem = vscode.QuickPickItem & { action: Action };
+    const client = target.kind === 'codex' || target.kind === 'google' ? target.kind : undefined;
+    const clientUpdate: ActionItem[] = client && this.clientUpdates?.available(client)
+      ? [{ label: '$(cloud-download) Update now', description: this.clientVersion(target.id), action: 'clientupdate' }] : [];
     const common = (items: ActionItem[]): ActionItem[] => [
       { label: '$(pulse) Test connection', description: 'one tiny request, as Claude Code sends it', action: 'test' },
       {
@@ -2933,6 +3030,7 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
       await vscode.window.showQuickPick<ActionItem>(
         isGoogle(target)
           ? [
+              ...clientUpdate,
               { label: '$(pulse) Test connection', description: 'sign-in and models only — no prompt', action: 'test' },
               {
                 label: '$(organization) Workers',
@@ -2948,6 +3046,7 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
             ]
           : isCodex(target)
           ? [
+              ...clientUpdate,
               { label: '$(pulse) Test connection', description: target.codexAuth === 'api-key' ? 'checks the API key' : 'who Codex is signed in as', action: 'test' },
               {
                 label: '$(organization) Workers',
@@ -3060,10 +3159,20 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
         if (isGoogle(target)) { await this.signInGoogle(target); return; }
         await this.checkCodex(target);
         return;
-      case 'googlemodels':
-        await this.ensureGoogleFacts();
-        this.onDidChange.fire();
+      case 'clientupdate':
+        if (client) await this.clientUpdates?.update(client);
         return;
+      case 'googlemodels': {
+        try {
+          await this.refreshGoogleModels(target.id);
+          const result = `${target.name}: model lookup finished.`;
+          if (this.clientUpdates) this.clientUpdates.modelRefreshResult('google', result);
+          else void vscode.window.showInformationMessage(result);
+        } finally {
+          void this.clientUpdates?.check('google', true);
+        }
+        return;
+      }
       case 'googlehome': {
         const mode = sharesUserGoogle(target) ? 'own' : 'shared';
         const users = this.sharedGoogleUsers();
@@ -3104,10 +3213,17 @@ export class ProviderManager implements vscode.Disposable, WorkerSource {
         Object.assign(updated, { extraModels: picked.extraModels, models: picked.models });
         break;
       }
-      case 'codexmodels':
-        await this.refreshCodexModels(target);
-        vscode.window.showInformationMessage(`${target.name}: model list refreshed.`);
+      case 'codexmodels': {
+        try {
+          await this.refreshCodexModels(target);
+          const result = `${target.name}: model lookup finished.`;
+          if (this.clientUpdates) this.clientUpdates.modelRefreshResult('codex', result);
+          else void vscode.window.showInformationMessage(result);
+        } finally {
+          void this.clientUpdates?.check('codex', true);
+        }
         return;
+      }
       case 'test': {
         if (isGoogle(target)) { await this.checkGoogle(target); return; }
         if (isCodex(target)) {

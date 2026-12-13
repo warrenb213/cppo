@@ -446,6 +446,16 @@ An API-key Codex provider can also bill a whole chat window: *Edit or Remove a P
 
 ---
 
+### Client versions and updates
+
+Some providers offer new models only to newer clients. CPPO reads the installed Codex or Antigravity version with `--version` for clients used by enabled providers on this host. It checks for a newer stable release at startup and while the window stays open, at most once a day per client across all windows and accounts. *Refresh model list* on a Codex provider, or *Refresh models* on a Google AI provider, starts a background version check when the lookup finishes, bypassing the daily cache. The model lookup result or error appears independently of the version notice. CPPO keeps the last successful version reading for each resolved binary. Failed checks only go to the CPPO log.
+
+A notice says which version is available and why updating can unlock more models. **Update now** runs visibly in a new terminal named *CPPO: Update Codex* or *CPPO: Update Antigravity*. It uses `npm install -g @openai/codex@<latest>` for a global npm Codex install, keeping its install prefix and using that prefix’s npm when available or npm on PATH otherwise, `brew upgrade codex` for Homebrew, or `<agy bin> update` for Antigravity. CPPO resolves the binary's real path first; for other Codex installs, including the OpenAI extension's bundled binary, it explains how it is installed and opens the releases page. It never installs or updates a client automatically. CPPO uses Linux’s `flock` to allow one update per resolved installation across windows. If agent tasks using that client are running anywhere on the host, CPPO asks before proceeding; those tasks keep their current process. When the update command exits, CPPO re-reads the version, reports what changed, and refreshes provider model lists. The terminal output stays open until you press Enter; **Done** checks whether the command has finished.
+
+**What's new** opens [Codex releases](https://github.com/openai/codex/releases) or [Antigravity's changelog](https://github.com/google-antigravity/antigravity-cli/blob/main/CHANGELOG.md). **Skip this version** remembers your choice on this host; a later version can notify again. Each new release is announced once per host. The model refresh result includes **Update now** when an update is already known, including after **Skip this version**. Provider menus, the Orchestration panel, the account hover and `list_workers` show the installed version and `· <latest> available` when relevant.
+
+Set **`cppo.clientUpdates.check`** to `false` to disable the entire feature, including checks on model refresh. It defaults to `true`, can only be set at machine scope, and works in Restricted Mode because it reads no workspace content. The only version requests are anonymous HTTPS GETs to [`registry.npmjs.org/@openai/codex/latest`](https://registry.npmjs.org/@openai/codex/latest) for Codex and [`raw.githubusercontent.com/google-antigravity/antigravity-cli/refs/heads/main/CHANGELOG.md`](https://raw.githubusercontent.com/google-antigravity/antigravity-cli/refs/heads/main/CHANGELOG.md) for Antigravity, only when the corresponding client is in use. These direct requests use the generic `User-Agent: cppo`, no cookies or identifiers, and carry no account, project, path or machine data. Results, timestamps and notification/skip choices stay in `~/.claude-windows/client-versions.json` on this host (mode `600`). Updates you explicitly start use the client's own updater or package manager.
+
 ## Commands
 
 All under **CPPO** in the Command Palette; most are also in the status bar hover.
@@ -497,8 +507,9 @@ All under **CPPO** in the Command Palette; most are also in the status bar hover
 
 This extension manages credentials, so it holds itself to a strict policy — each point verifiable in the source.
 
-- **No telemetry, no analytics, no runtime dependencies** — your files, the `vscode` API and Node's standard library.
-- **Network requests, all to services you set up:**
+- **No telemetry or analytics.** The only update check is the optional, anonymous [client-version check](#client-versions-and-updates), controlled by `cppo.clientUpdates.check`. No runtime dependencies — your files, the `vscode` API and Node's standard library.
+- **Network requests:**
+  - optional client-version checks: anonymous HTTPS GETs to `https://registry.npmjs.org/@openai/codex/latest` and `https://raw.githubusercontent.com/google-antigravity/antigravity-cli/refs/heads/main/CHANGELOG.md`, only for clients your enabled providers use, at most daily per host/client and in the background after a manual model refresh; no cookies, identifiers, account, project, path or machine data, only the generic `User-Agent: cppo`; turning off `cppo.clientUpdates.check` stops these checks entirely, including in Restricted Mode;
   - a gateway's model list (`GET /v1/models`), when added, daily while in use, and on *Refresh*;
   - a provider's connection test: one tiny request when it's added and on *Test connection*;
   - worker calls (`delegate`), to the worker's provider, with what the lead sends;
