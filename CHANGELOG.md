@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.35.1 — 2026-12-19
+
+- Fixed image consultations to Google AI failing with "stream input message is missing the \"event\" field" on Antigravity 1.6. Antigravity 1.6 accepts only text in that stream, so CPPO now puts the images in the consultation's private folder and Gemini opens them with its file reader. This also fixes the one-time image check for Gemini workers.
+
 ## 1.35.0 — 2026-12-12
 
 - **New models can need a newer client.** CPPO checks the Codex and Antigravity CLIs used by enabled providers once a day and in the background after *Refresh models*. Provider details and `list_workers` show the last successful version reading for the resolved binary and any newer release; a notice explains why updating can unlock more models. Each release is announced once per host, with *What's new* and *Skip this version* actions. *Update now* stays available for skipped releases.

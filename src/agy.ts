@@ -4,7 +4,7 @@ import * as path from 'path';
 import { createInterface } from 'readline';
 import { execFile, spawn } from 'child_process';
 import type { UsageEntry, UsageWindow } from './usage';
-import { ConsultImage, imageUserMessage } from './consultImages';
+import { ConsultImage } from './consultImages';
 
 /**
  * Google AI workers through Antigravity's own CLI (agy 1.4.x). Only agy uses
@@ -465,7 +465,8 @@ export function writeAgySettings(file: string, settings: object): void {
 /**
  * One consultation in an empty temporary directory, with shell and URL tools
  * denied. Callers must confirm agySignedIn first; this also checks defensively
- * because a signed-out prompt would start interactive OAuth. Images use stdin.
+ * because a signed-out prompt would start interactive OAuth. Images are files
+ * in that directory, opened with read_file.
  */
 export async function callAgyWorker(
   ctx: AgyContext,
@@ -489,18 +490,12 @@ export async function callAgyWorker(
   let files: (AgyRunFiles & { input?: string }) | undefined;
   const started = Date.now();
   try {
-    files = images.length ? agyImageInput(prompt, images) : agyPromptArgs(prompt);
+    files = agyPromptArgs(images.length ? agyImagePrompt(prompt, writeAgyImages(dir, images)) : prompt);
     settingsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cpa-agy-settings-'));
     const settingsFile = path.join(settingsDir, 'settings.json');
     writeAgySettings(settingsFile, agyConfinedSettings({ read: [dir, ...(files.spillDir ? [files.spillDir] : [])], write: [dir] }));
-    const r = await run(ctx, [...files.args, '--model', slug, '--output-format', images.length ? 'stream-json' : 'json', '--settings', settingsFile, '--print-timeout', `${timeoutMs / 1000}s`], timeoutMs, dir, files.input, signal);
-    let result = parseAgyLine(r.stdout);
-    if (images.length) {
-      for (const line of r.stdout.split(/\r?\n/)) {
-        const ev = parseAgyLine(line);
-        if (ev?.event === 'result') result = ev.result ?? ev;
-      }
-    }
+    const r = await run(ctx, [...files.args, '--model', slug, '--output-format', 'json', '--settings', settingsFile, '--print-timeout', `${timeoutMs / 1000}s`], timeoutMs, dir, files.input, signal);
+    const result = parseAgyLine(r.stdout);
     // A successful answer may itself discuss signing in; only diagnostics or
     // unstructured OAuth output indicate that the CLI entered its login flow.
     if (signInPrompt(r.stderr) || (!result?.status && signInPrompt(r.stdout))) throw new Error("Google AI isn't signed in");
@@ -525,9 +520,23 @@ export async function callAgyWorker(
   }
 }
 
-/** Unverified: no vendored agy input schema; use Anthropic-style user/image blocks pending a live check. */
-export function agyImageInput(prompt: string, images: ConsultImage[]): AgyRunFiles & { input: string } {
-  return { args: ['-p=', '--input-format', 'stream-json'], input: imageUserMessage(prompt, images), cleanup() {} };
+/**
+ * Antigravity 1.6 takes only text in --input-format stream-json, so images are
+ * written into the consultation's own folder (already readable, nothing else
+ * is) and the model opens them with read_file, which reads images natively.
+ */
+export function writeAgyImages(dir: string, images: ConsultImage[]): string[] {
+  const ext: Record<ConsultImage['mediaType'], string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif' };
+  return images.map((im, i) => {
+    const name = `image-${i + 1}.${ext[im.mediaType]}`;
+    fs.writeFileSync(path.join(dir, name), im.data, { mode: 0o600 });
+    return name;
+  });
+}
+
+export function agyImagePrompt(prompt: string, names: string[]): string {
+  const list = names.map((n, i) => `Image ${i + 1}: ./${n}`).join('\n');
+  return `${prompt}\n\n<images>\nThe images for this request are files in your current folder. Open each one with your read_file tool and look at it before answering; refer to them as Image 1, Image 2 and so on, not by file name or path.\n${list}\n</images>`;
 }
 
 /** Check image generation once, on the cheapest available family, without touching the workspace. */
